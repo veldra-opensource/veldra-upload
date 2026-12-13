@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import veldra_attrs as attrs
 import veldra_seed as seed
@@ -915,6 +915,47 @@ def api_get_json(config: Config, path: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"Réponse JSON invalide pour {path} : {exc}") from exc
+
+
+VERSION_GROUPS = ("resolution", "source", "codec-video", "dynamique", "langue-audio")
+
+
+def existing_versions(config: Config, tmdb_id: Any, tmdb_type: str) -> Optional[list[dict]]:
+    identifier = str(tmdb_id)
+    if not config.token or not re.fullmatch(r"[1-9][0-9]*", identifier) or tmdb_type not in {"movie", "tv"}:
+        return None
+    query = urlencode({"tmdb_id": identifier, "tmdb_type": tmdb_type})
+    try:
+        data = api_get_json(config, f"/api/v1/torrents/existants?{query}")
+    except (SystemExit, OSError):
+        return None
+    versions = data.get("versions") if isinstance(data, dict) else None
+    return [version for version in versions if isinstance(version, dict)] if isinstance(versions, list) else None
+
+
+def matching_version(prepared: dict, version: dict, tmdb_type: str, title: str) -> bool:
+    attributes = version.get("attributes")
+    if not isinstance(attributes, dict):
+        return False
+    for group in VERSION_GROUPS:
+        values = attributes.get(group)
+        if not prepared.get(group) or not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            return False
+        if set(prepared[group]) != set(values):
+            return False
+    if tmdb_type != "tv":
+        return True
+
+    def scope(name: str):
+        if re.search(r"\b(?:integrale|intégrale)\b", name, re.I):
+            return ("integrale",)
+        if span := season_range(name):
+            return ("range", *span)
+        parsed = tmdb.parse_release_name(name)
+        return (parsed.season, parsed.episode) if parsed.season else None
+
+    target = scope(title)
+    return target is not None and target == scope(str(version.get("title") or ""))
 
 
 def _multipart(

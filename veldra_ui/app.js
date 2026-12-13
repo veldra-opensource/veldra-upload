@@ -661,6 +661,21 @@ async function editRow(id) {
 
 /* ------------------------------------------------------------- Publication */
 
+function existingVersionsHtml(versions, duplicate = false) {
+    if (!Array.isArray(versions)) return "";
+    const groups = ["resolution", "source", "codec-video", "codec-audio", "dynamique", "langue-audio"];
+    return `<section class="field">
+        <strong>Déjà sur Veldra (${versions.length})</strong>
+        ${duplicate ? '<p class="warn" role="status">Une version aux mêmes caractéristiques existe déjà. Vous pouvez quand même publier.</p>' : ""}
+        ${versions.length ? `<ul class="facts">${versions.map((version) => {
+            const tags = groups.flatMap((group) => Array.isArray(version.labels?.[group]) ? version.labels[group] : []);
+            return `<li><strong>${esc(String(version.title ?? ""))}</strong>
+                <div>${version.status === "active" ? "En ligne" : "En attente"} · ${humanSize(Number(version.size_bytes) || 0)} · ${Number(version.seeders) || 0} seeder(s)</div>
+                <div class="chips">${tags.map((tag) => `<span class="chip">${esc(String(tag))}</span>`).join("")}</div></li>`;
+        }).join("")}</ul>` : "<p>Aucune version de cette œuvre sur Veldra</p>"}
+    </section>`;
+}
+
 async function publish() {
     const p = parse(await call("publishPrepare"));
     if (p.error && ui.screen === "guide") return guideError("Publication impossible", p.error);
@@ -691,6 +706,7 @@ async function publish() {
             <button type="button" class="btn btn--ghost" id="publish-content">Vérifier les fichiers inclus avant publication</button>
             ${p.drafts.map((draft) => `
                 <div class="field">
+                    ${existingVersionsHtml(draft.existing_versions, draft.possible_duplicate)}
                     <label class="field__label" for="publish-title-${draft.id}">Titre sur Veldra · ${esc(draft.file)}</label>
                     <div class="inline-pick">
                         <input class="input" id="publish-title-${draft.id}" data-title-id="${draft.id}" value="${esc(ui.screen === "guide" ? draft.original_title ?? draft.title : draft.title)}" maxlength="255" spellcheck="false">
@@ -1450,7 +1466,7 @@ function renderContent(container, data) {
 }
 
 function contentModal(data, title = "Contenu du dossier", actions = [["Fermer"]]) {
-    const m = modal({title, wide: true, body: `<p>${esc(data.name || "")}</p><div data-content-body></div>`, actions});
+    const m = modal({title, wide: true, body: `<p>${esc(data.name || "")}</p>${existingVersionsHtml(data.existing_versions)}<div data-content-body></div>`, actions});
     renderContent($("[data-content-body]", m), data);
     return m;
 }

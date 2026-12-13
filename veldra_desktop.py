@@ -673,6 +673,25 @@ class Backend(QObject):
         def worker():
             try:
                 data = outils.creation_inventory(source, method, each, self.seedbox)
+                if method != "audiobooks" and data["torrents"] == 1:
+                    name = data["name"]
+                    parsed = core.tmdb.parse_release_name(name)
+                    if any(core.tmdb.parse_release_name(entry["path"]).kind == "tv" for entry in data["entries"]):
+                        parsed.kind = "tv"
+                    identifier = re.search(r"\[tmdbid-(\d+)\]", name, re.I)
+                    tmdb_id = identifier[1] if identifier else None
+                    if not tmdb_id and self.config.token and self.config.tmdb_mode != "off":
+                        key = self.config.tmdb_key or (prefs_store.load_secret("tmdb_key") if self.prefs.get("remember_tmdb") else "")
+                        if key:
+                            try:
+                                match = core.tmdb.TmdbClient(key, self.config.tmdb_language).search(parsed)
+                                if match:
+                                    tmdb_id = match.tmdb_id
+                            except (core.tmdb.TmdbError, OSError):
+                                pass
+                    versions = core.existing_versions(replace(self.config, timeout_seconds=5), tmdb_id, parsed.kind)
+                    if versions is not None:
+                        data["existing_versions"] = versions
             except (OSError, ValueError, EOFError, creator.CreateError) as exc:
                 data = {"error": str(exc)}
             except Exception as exc:
@@ -1581,6 +1600,7 @@ class Backend(QObject):
             self.queue.put(("info", f"Filtre : {core.VISIBILITY_LABELS[visibility]}. Seed : {core._seed_label(seeding)}."))
             filtered = 0
             genre_cache: dict[str, list[str]] = {}
+            version_cache = {}
             for index, torrent_path in enumerate(files, start=1):
                 core.seed.check_cancel(cancel)
                 try:
@@ -1608,13 +1628,21 @@ class Backend(QObject):
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
                 else:
-                    if self.config.tmdb_mode != "site" or item.category_slug == "series":
+                    if self.config.tmdb_mode != "site" or item.category_slug in {"series", "films"}:
                         core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
                     if item.tmdb_season_counts and not manual:
                         override = core.find_override(relative, overrides)
                         core.validate_preview_category(item, self.config, override, forced, self.catalog,
                                                        pack_kind=pack_kind)
                     core.apply_site_tmdb(item, self.config)
+                    explicit_id = re.search(r"\[tmdbid-(\d+)\]", item.meta.name, re.I) if item.meta else None
+                    tmdb_id = item.extra.get("tmdb_id") or (explicit_id[1] if explicit_id else None)
+                    tmdb_type = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
+                    if tmdb_id:
+                        key = (str(tmdb_id), tmdb_type)
+                        if key not in version_cache:
+                            version_cache[key] = core.existing_versions(replace(self.config, timeout_seconds=5), *key)
+                        item.existing_versions = version_cache[key]
                     current_seeding = seeding
                     if item.meta is not None:
                         item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
@@ -1828,6 +1856,7 @@ class Backend(QObject):
         new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog,
                                  origin_path=item.origin_path)
         core.apply_site_tmdb(new, self.config)
+        new.existing_versions = getattr(item, "existing_versions", None)
         new.client_data_dir = item.client_data_dir
         new.existing_nfo_info = getattr(item, "existing_nfo_info", {})
         if item.seed_note and not new.error:
@@ -1883,6 +1912,13 @@ class Backend(QObject):
 
     def _publish_draft(self, item_id: int) -> dict:
         item = self.items[item_id]
+        versions = getattr(item, "existing_versions", None)
+        tmdb_type = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
+        prepared = {}
+        for token in self._attribute_tokens(item):
+            group, separator, value = token.partition(":")
+            if separator:
+                prepared.setdefault(group, []).append(value)
         suggested = core.suggest_veldra_title(item)[:255]
         default = item.title
         if item.meta and default in (item.meta.name, item.path.stem):
@@ -1907,6 +1943,9 @@ class Backend(QObject):
                 report_warning = result.get("error", "")
         return {
             "id": item_id, "file": item.path.name, "title": default, "original_title": item.title, "suggested": suggested,
+            "existing_versions": versions,
+            "possible_duplicate": any(core.matching_version(prepared, version, tmdb_type, suggested or item.title)
+                                      for version in versions or []),
             "description": description, "description_note": item.extra.get("_description_note", ""),
             "has_nfo": item.nfo is not None,
             "report_inserted": report_inserted, "report_warning": report_warning,
