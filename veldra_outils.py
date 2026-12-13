@@ -237,10 +237,10 @@ class Seedbox:
             "remote": True,
         }
 
-    def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int, cancel) -> list[Path]:
+    def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int, cancel, *, names=None) -> list[Path]:
         with self.lock:
             session = self.require()
-        return session.stage_torrents(folder, destination, recursive, limit, cancel=cancel)
+        return session.stage_torrents(folder, destination, recursive, limit, cancel=cancel, names=names)
 
     def verifier(self, folder: str, cancel) -> Callable[[Any, str], str]:
         session = self.require()

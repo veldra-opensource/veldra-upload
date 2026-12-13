@@ -478,6 +478,61 @@ class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
 
 
 class SuggestedTitleTests(unittest.TestCase):
+    def test_title_uses_verified_ffmpeg_depth_and_common_audio_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nfo = Path(tmp) / "Film.nfo"
+            video = "Vidéo : H.265 / HEVC · Main 10 · 3840 × 2160 · yuv420p10le\n"
+            french = "Audio 1 : fre · E-AC-3 · 5.1(side) · 512 kb/s · VFF - 5.1\n"
+            item = core.PreviewItem(
+                Path("Film.torrent"), nfo=nfo, category_slug="films", title="Film.2002",
+                attribute_labels=["Langue audio : MULTi", "Résolution : 4K / 2160p", "Source : BluRay"],
+            )
+            for english, expected in (
+                ("E-AC-3 · 5.1 · 512 kb/s", "10bits.DDP5.1.HEVC"),
+                ("E-AC-3 · 2.0 · 192 kb/s", "10bits.DDP.HEVC"),
+                ("AAC · 2.0 · 192 kb/s", "10bits.HEVC"),
+            ):
+                with self.subTest(english=english):
+                    nfo.write_text(video + french + "Audio 2 : eng · " + english, encoding="utf-8")
+                    self.assertEqual(core.suggest_veldra_title(item), "Film.2002.MULTi.VFF.2160p.BluRay." + expected)
+            item.title = "Film.2002.2160p.BluRay.DDP5.1.HEVC"
+            self.assertEqual(core.suggest_veldra_title(item), "Film.2002.MULTi.VFF.2160p.BluRay.10bits.HEVC")
+            nfo.write_text(video + french + "Audio 2 : fra · AAC · 2.0 · 192 kb/s · VFQ\n"
+                           "Audio 3 : eng · AAC · 2.0 · 192 kb/s", encoding="utf-8")
+            self.assertEqual(core.suggest_veldra_title(item), "Film.2002.MULTi.2160p.BluRay.10bits.HEVC")
+            nfo.write_text(video + french.replace("VFF - 5.1", "Français") +
+                           "Audio 2 : eng · AAC · 2.0 · 192 kb/s", encoding="utf-8")
+            self.assertEqual(core.suggest_veldra_title(item), "Film.2002.MULTi.2160p.BluRay.10bits.HEVC")
+
+    def test_title_uses_ddp_once_for_two_eac3_tracks(self):
+        groups = [core.AttributeGroup(
+            id=1, slug="codec-audio", name="Codec audio", required=False, multiple=True,
+            values={1: ("eac3", "E-AC3 / DD+"), 2: ("ac3", "AC3 / DD")},
+        )]
+        catalog = core.Catalog(categories={1: core.Category(1, "films", "Films", groups=groups)},
+                               has_attribute_info=True)
+        report = "Audio 1 : fre · E-AC-3 · 5.1\nAudio 2 : eng · E-AC-3 · 5.1"
+        for extra, expected in (("", [1]), ("\nAudio 3 : eng · AC-3 · stereo", [1, 2])):
+            with self.subTest(extra=extra):
+                detection = core.attrs.match_groups(groups, [("NFO", core.attrs.features_from_nfo(report + extra))])
+                ids, labels = core.resolve_attributes(core.Config(), None, "Film.2002", 1, catalog, auto=detection)
+                self.assertEqual(ids, expected)
+                item = core.PreviewItem(Path("film.torrent"), category_slug="films", title="Film.2002",
+                                        attribute_labels=labels)
+                self.assertEqual(core.suggest_veldra_title(item), "Film.2002.DDP" if not extra else "Film.2002")
+
+    def test_remux_after_hdr_sets_source_and_survives_title_suggestion(self):
+        release = "Coco.2017.MULTI.2160p.BluRay.HDR.REMUX.HEVC.TRUEHD.Atmos-M4eg"
+        group = core.AttributeGroup(id=1, slug="source", name="Source", required=True,
+                                    values={1: ("bluray", "BluRay"), 2: ("bluray-remux", "BluRay Remux")})
+        catalog = core.Catalog(categories={1: core.Category(1, "films", "Films", groups=[group])},
+                               has_attribute_info=True)
+        ids, labels = core.resolve_attributes(core.Config(), None, release, 1, catalog)
+        self.assertEqual(ids, [2])
+        item = core.PreviewItem(Path("Coco.torrent"), category_slug="films", title=release, attribute_labels=labels)
+        self.assertIn(".BluRay.REMUX.HDR.", core.suggest_veldra_title(item))
+        self.assertEqual(core.resolve_attributes(core.Config(), {"attributes": "source:bluray"}, release, 1, catalog)[0], [1])
+
     def test_published_title_keeps_declared_release_tags(self):
         item = core.PreviewItem(Path("aquaman.torrent"), category_slug="films", title=(
             "AQUAMAN.2018.IMAX.2160P.CUSTOM.VF2.MULTi.BLURAY.REMUX.HEVC."
