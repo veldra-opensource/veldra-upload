@@ -276,11 +276,14 @@ def features_from_nfo(text: str) -> list[str]:
             match = re.search(r"\b(\d{3,4})\s*[×xX]\s*(\d{3,4})\b", line)
             if match:
                 dimensions.append((int(match[1]), int(match[2]), False))
-    blocks = re.split(r"(?im)^\s*(?=General|Video|Audio|Text|Menu|Image)(?:General|Video|Audio|Text|Menu|Image)(?: #\d+)?\s*$", text)
-    for block in blocks:
+    blocks = re.split(r"(?im)^\s*(Général|General|Vidéo|Video|Audio|Texte|Text|Menu|Image)(?: #\d+)?[ \t]*\r?$", text)
+    tracks = list(zip(blocks[1::2], blocks[2::2]))
+    for section, block in tracks:
+        if section.casefold() not in {"vidéo", "video"}:
+            continue
         width = re.search(r"(?im)^\s*(?:Width|Largeur)\s*:\s*([\d \u00a0\u202f]+)", block)
         height = re.search(r"(?im)^\s*(?:Height|Hauteur)\s*:\s*([\d \u00a0\u202f]+)", block)
-        if width and height and re.search(r"(?im)^\s*(?:Scan type|Display aspect ratio|Chroma subsampling|Format profile)\s*:", block):
+        if width and height:
             dimensions.append((int(re.sub(r"\s", "", width[1])), int(re.sub(r"\s", "", height[1])), bool(re.search(r"(?im)^\s*Scan type\s*:\s*Interlaced", block))))
     resolutions = set()
     for width, height, interlaced in dimensions:
@@ -312,20 +315,25 @@ def features_from_nfo(text: str) -> list[str]:
         if track:
             tag = track[1].lower()
             ffmpeg_languages.add(aliases.get(tag, tag))
-        if re.fullmatch(r"(?:General|Video|Audio|Text|Menu)(?: #\d+)?", stripped, re.I):
+        if re.fullmatch(r"(?:Général|General|Vidéo|Video|Audio|Texte|Text|Menu|Image)(?: #\d+)?", stripped, re.I):
             in_audio = stripped.casefold().startswith("audio")
         elif in_audio:
             key, _, value = stripped.partition(":")
-            if key.strip().casefold() == "language" and value.strip():
+            if key.strip().casefold() in {"language", "langue"} and value.strip():
                 languages.add(norm(value))
     if len(languages) > 1 or len(ffmpeg_languages - {"und", "zxx", "mul"}) > 1:
         features = [feature for feature in features if feature != "multi"]
         features.insert(0, "multi")
+    elif languages and not languages.intersection({"francais", "french", "fr", "fra", "fre", "und", "unknown", "inconnu"}):
+        if any(section.casefold() in {"text", "texte"} and re.search(
+            r"(?im)^(?:Langue|Language)[ \t]*:[ \t]*(?:Français|French|fr|fra|fre)[ \t]*\r?$", block,
+        ) for section, block in tracks):
+            features.insert(0, "vostfr")
     return features
 
 
 def release_tags_from_nfo(text: str) -> tuple[str, str, str, bool, str]:
-    """Lit les lignes de pistes du rapport FFmpeg de Veldra."""
+    """Lit les pistes des rapports FFmpeg et MediaInfo."""
     video = re.findall(r"^Vidéo\s*:\s*([^\r\n]+)", text, re.I | re.M)
     depth = codec = ""
     if len(video) == 1:
@@ -338,13 +346,32 @@ def release_tags_from_nfo(text: str) -> tuple[str, str, str, bool, str]:
 
     codecs = {"eac3": "DDP", "ac3": "AC3", "aac": "AAC", "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}
     audio = [line.split("·") for line in re.findall(r"^Audio\s+\d+\s*:\s*([^\r\n]+)", text, re.I | re.M)]
+    sections = re.split(r"(?im)^\s*(Vidéo|Video|Audio|Texte|Text|Image|Menu)(?: #\d+)?[ \t]*\r?$", text)
+    if not video:
+        videos = [block for section, block in zip(sections[1::2], sections[2::2])
+                  if section.casefold() in {"video", "vidéo"}]
+        if len(videos) == 1:
+            block = videos[0]
+            bits = re.search(r"(?im)^(?:Bit depth|Profondeur binaire)\s*:\s*(8|10|12)\s*bits?\b", block)
+            depth = bits[1] + "bits" if bits else ""
+            fmt = re.search(r"(?im)^Format[ \t]*:[ \t]*(AVC|HEVC)[ \t]*\r?$", block)
+            if fmt:
+                codec = {"avc": "H264", "hevc": "HEVC"}[fmt[1].lower()]
+    if not audio:
+        for section, block in zip(sections[1::2], sections[2::2]):
+            if section.casefold() != "audio":
+                continue
+            fmt = re.search(r"(?im)^Format[ \t]*:[ \t]*([^\r\n]+)", block)
+            layout = re.search(r"(?im)^(?:Channel layout|Agencement des canaux)[ \t]*:[ \t]*L[ \t]+R[ \t]*\r?$", block)
+            audio.append(["", fmt[1].strip() if fmt else "", "2.0" if layout else "", ""])
     french_variants = {
         match[1].upper() if (match := re.match(r"\s*(VFF|VFQ|VFI|VOF)\b", fields[-1], re.I)) else ""
         for fields in audio
         if re.fullmatch(r"\s*(?:fr|fra|fre)(?:[-_][a-z0-9]+)*\s*", fields[0], re.I)
     }
     variant = french_variants.pop() if len(french_variants) == 1 else ""
-    track_codecs = [norm(fields[1]) for fields in audio if len(fields) >= 2]
+    track_codecs = ["aac" if norm(fields[1]) == "aaclc" else norm(fields[1])
+                    for fields in audio if len(fields) >= 2]
     distinct = set(track_codecs)
     if len(distinct) > 1:
         return depth, codec, "", True, variant

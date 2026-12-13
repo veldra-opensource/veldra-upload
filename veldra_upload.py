@@ -1657,11 +1657,16 @@ def suggest_veldra_title(item: PreviewItem) -> str:
               "blurayremux": "BluRay.REMUX", "bdrip": "BDRip",
               "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(source_key, "")
     report_depth = report_codec = report_audio = french_variant = ""
+    report_path = ""
     mixed_audio = False
     if item.nfo is not None and not (item.meta and item.meta.multi_file):
+        report = attrs.read_nfo_text(item.nfo)
         report_depth, report_codec, report_audio, mixed_audio, french_variant = attrs.release_tags_from_nfo(
-            attrs.read_nfo_text(item.nfo),
+            report,
         )
+        reported_path = re.search(r"(?im)^(?:Nom complet|Complete name)[ \t]*:[ \t]*([^\r\n]+)", report)
+        if reported_path:
+            report_path = reported_path[1].strip()
     if language.casefold() == "multi" and french_variant:
         language = f"MULTi.{french_variant}"
     codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC)\b")
@@ -1727,7 +1732,15 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     else:
         common_team = ""
     edition = [tag for tag in ("IMAX", "CUSTOM", "REPACK", "PROPER") if token(r"\b" + tag + r"\b")]
-    platform = token(r"\b(?:AMZN|DSNP|NF|ATVP|HMAX)\b") if source.startswith("WEB") else ""
+    platform = ""
+    if source.startswith("WEB"):
+        platform = token(r"\b(?:AMZN|DSNP|NF|ATVP|HMAX|CR)\b").upper()
+        if not platform and any(
+            part.casefold() == "crunchyroll"
+            for path in (str(item.origin_path or item.path), item.client_data_dir, report_path)
+            for part in re.split(r"[/\\]", path)
+        ):
+            platform = "CR"
     remastered = "REMASTERED" if token(r"\bREMASTERED\b") else ""
     parts = [title, marker, *edition, language, resolution, platform, source, remastered, depth, *technical_tags, codec]
     proposed = ".".join(part for part in parts if part)
