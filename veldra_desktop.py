@@ -1319,10 +1319,11 @@ class Backend(QObject):
         self._refresh()
         self.emit("create_started", count=1)
         threading.Thread(target=self._remote_create_worker,
-                         args=(method, source, destination, announce, profile), daemon=True).start()
+                         args=(method, source, destination, announce, profile, options.get("guided_scan")),
+                         daemon=True).start()
 
     def _remote_create_worker(self, method: str, source: str, destination: str, announce: str,
-                              profile: dict) -> None:
+                              profile: dict, guided_scan: dict | None = None) -> None:
         import posixpath
         name = posixpath.basename(source)
         made, errors = [], []
@@ -1387,7 +1388,9 @@ class Backend(QObject):
             errors.append(f"{name} : {exc}")
         except Exception as exc:  # always release the creation state
             errors.append(f"{name} : erreur de création ({type(exc).__name__})")
-        self.queue.put(("remote_create_done", (made, errors, outils.PREFIX + destination, outils.PREFIX + posixpath.dirname(source), cancelled)))
+        self.queue.put(("remote_create_done", (
+            made, errors, outils.PREFIX + destination, outils.PREFIX + posixpath.dirname(source), cancelled, guided_scan,
+        )))
 
     # ---------------------------------------------------------------- analyse
 
@@ -1584,13 +1587,13 @@ class Backend(QObject):
                      remote_folder: Optional[str] = None, pack_kind: Optional[str] = None) -> None:
         cancel = self.scan_cancel.is_set
         try:
-            if remote_folder:
-                self.queue.put(("info", "Seedbox : copie des .torrent (et de leurs NFO et images) pour l'analyse…"))
-                files = self.seedbox.stage_torrents(remote_folder, folder, recursive, limit, cancel)
-            else:
-                files = core.discover_torrents(folder, recursive, cancel=cancel)
             selected_names = self.scan_options.get("created_files")
             selected_names = {name for name in selected_names if isinstance(name, str) and Path(name).name == name and name.lower().endswith(".torrent")} if isinstance(selected_names, list) else set()
+            if remote_folder:
+                self.queue.put(("info", "Seedbox : copie des .torrent (et de leurs NFO et images) pour l'analyse…"))
+                files = self.seedbox.stage_torrents(remote_folder, folder, recursive, limit, cancel, names=selected_names)
+            else:
+                files = core.discover_torrents(folder, recursive, cancel=cancel)
             if selected_names:
                 files = [path for path in files if path.parent == folder and path.name in selected_names]
             total = len(files)
@@ -2510,14 +2513,25 @@ class Backend(QObject):
             self.emit("tool_done", tool=tool, message=message, ok=ok, suggestions=suggestions)
             self._refresh()
         elif kind == "remote_create_done":
-            made, errors, output, parent, cancelled = payload
+            made, errors, output, parent, cancelled, guided_scan = payload
             self.creating = False
             self.tool_busy = ""
             for name in made:
                 self.log(f"Créé sur la seedbox : {name}", "ok")
             for error in errors:
                 self.log(f"Non créé : {error}", "warn")
-            self.emit("create_done", made=len(made), files=made, errors=errors, output=output, data_parent=parent, cancelled=cancelled)
+            auto_scan = bool(made) and isinstance(guided_scan, dict)
+            self.emit("create_done", made=len(made), files=made, errors=errors, output=output,
+                      data_parent=parent, cancelled=cancelled, auto_scan=auto_scan)
+            if auto_scan:
+                try:
+                    self._start_scan({
+                        **guided_scan, "folder": output, "data_dir": parent, "created_files": made,
+                        "recursive": False, "limit": 0, "pack_kind": "", "guided": True,
+                    })
+                except Exception as exc:
+                    self.log(f"Impossible de lancer l’analyse après la création : {exc}", "error")
+                    self.emit("alert", title="Analyse indisponible", message=str(exc))
             self._refresh()
         elif kind == "scan_cancelled":
             self.scanning = False

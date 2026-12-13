@@ -56,7 +56,7 @@ _PATTERNS: list[tuple[str, str]] = [
     ("truehd", r"truehd"),
     ("dts", r"dts(?:-?hd)?(?:-?ma)?"),
     ("eac3", r"e-?ac-?3|ddp(?:5\.1|7\.1)?|dd\+"),
-    ("ac3", r"ac-?3|dd5\.1|dd2\.0"),
+    ("ac3", r"(?<!e-)ac-?3|dd5\.1|dd2\.0"),
     ("aac", r"aac"),
     ("flac", r"flac"),
     ("opus", r"opus"),
@@ -137,6 +137,20 @@ def features_from_text(text: str) -> list[str]:
     found = [name for name, regex in _COMPILED if regex.search(cleaned)]
     drop = set().union(*(_SUPERSEDES.get(name, set()) for name in found)) if found else set()
     return [name for name in found if name not in drop]
+
+
+def release_folder_features(name: str) -> dict[str, str]:
+    """Un dossier de release doit indiquer une résolution, une source et un codec vidéo cohérents."""
+    features = set(features_from_text(name))
+    resolutions = set(re.findall(r"(?i)(?<![a-z0-9])(?:480p|576p|720p|1080[pi]|1440p|2160p)(?![a-z0-9])", name.lower()))
+    sources = features & {"bluray", "remux", "webdl", "webrip", "hdtv", "dvdrip"}
+    codecs = features & {"x264", "x265", "av1"}
+    if len(resolutions) != 1 or len(sources) != 1 or len(codecs) != 1:
+        return {}
+    source, = sources
+    if source in {"bluray", "remux"} and not re.search(r"(?i)(?<![a-z0-9])blu[._ -]?ray(?![a-z0-9])", name):
+        return {}
+    return {"resolution": resolutions.pop(), "source": source, "codec-video": codecs.pop()}
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +322,42 @@ def features_from_nfo(text: str) -> list[str]:
         features = [feature for feature in features if feature != "multi"]
         features.insert(0, "multi")
     return features
+
+
+def release_tags_from_nfo(text: str) -> tuple[str, str, str, bool, str]:
+    """Lit les lignes de pistes du rapport FFmpeg de Veldra."""
+    video = re.findall(r"^Vidéo\s*:\s*([^\r\n]+)", text, re.I | re.M)
+    depth = codec = ""
+    if len(video) == 1:
+        fields = [field.strip() for field in video[0].split("·")]
+        codec = {"h265hevc": "HEVC", "h264avc": "H264"}.get(norm(fields[0]), "")
+        depths = {match[1] for field in fields
+                  if (match := re.fullmatch(r"(?:yuva?\d{3}p|gbrap?|gray)(8|10|12)(?:le|be)", field, re.I))}
+        if len(depths) == 1:
+            depth = depths.pop() + "bits"
+
+    codecs = {"eac3": "DDP", "ac3": "AC3", "aac": "AAC", "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}
+    audio = [line.split("·") for line in re.findall(r"^Audio\s+\d+\s*:\s*([^\r\n]+)", text, re.I | re.M)]
+    french_variants = {
+        match[1].upper() if (match := re.match(r"\s*(VFF|VFQ|VFI|VOF)\b", fields[-1], re.I)) else ""
+        for fields in audio
+        if re.fullmatch(r"\s*(?:fr|fra|fre)(?:[-_][a-z0-9]+)*\s*", fields[0], re.I)
+    }
+    variant = french_variants.pop() if len(french_variants) == 1 else ""
+    track_codecs = [norm(fields[1]) for fields in audio if len(fields) >= 2]
+    distinct = set(track_codecs)
+    if len(distinct) > 1:
+        return depth, codec, "", True, variant
+    tag = codecs.get(track_codecs[0], "") if audio and len(track_codecs) == len(audio) else ""
+    if tag:
+        layouts = []
+        for fields in audio:
+            layout = next((match[1] for field in fields[2:-1]
+                           if (match := re.fullmatch(r"([1-9]\.[01])(?:\([^)]*\))?", field.strip()))), "")
+            layouts.append(layout)
+        if layouts[0] and len(set(layouts)) == 1:
+            tag += layouts[0]
+    return depth, codec, tag, False, variant
 
 
 def main_video_file(paths: Iterable[tuple[Optional[Path], int]]) -> Optional[Path]:

@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.5.0"
+__version__ = "2.5.2"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1492,6 +1492,7 @@ def mask_announce(url: str) -> str:
 
 
 BLURAY_SOURCE_PATTERN = r"(?i)\bblu[._ -]?ray\b"
+REMUX_SOURCE_PATTERN = r"(?i)(?<![a-z0-9])remux(?![a-z0-9])"
 PACK_VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".m2ts", ".mov", ".webm"}
 
 
@@ -1649,19 +1650,29 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     resolution = resolution or attributes.get("Résolution", "").split(" / ")[-1]
     declared_source = token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|Blu[._ -]?Ray(?:[._ -]REMUX)?|BDRip|HDTV|DVDRip|WEB)\b")
     source = declared_source or attributes.get("Source", "")
+    if re.sub(r"[._ -]", "", source.lower()) in {"", "bluray", "uhdbluray"} and token(REMUX_SOURCE_PATTERN):
+        source = "BluRay Remux"
     source_key = re.sub(r"[._ -]", "", source.lower())
     source = {"webdl": "WEB-DL", "webrip": "WEBRip", "web": "WEB", "bluray": "BluRay",
               "blurayremux": "BluRay.REMUX", "bdrip": "BDRip",
               "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(source_key, "")
+    report_depth = report_codec = report_audio = french_variant = ""
+    mixed_audio = False
+    if item.nfo is not None and not (item.meta and item.meta.multi_file):
+        report_depth, report_codec, report_audio, mixed_audio, french_variant = attrs.release_tags_from_nfo(
+            attrs.read_nfo_text(item.nfo),
+        )
+    if language.casefold() == "multi" and french_variant:
+        language = f"MULTi.{french_variant}"
     codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC)\b")
     video_codecs = {
         "x265hevc": "x265", "x264h264": "x264", "hevc": "x265", "avc": "x264",
         "x265": "x265", "x264": "x264", "av1": "AV1", "vp9": "VP9",
         "xvid": "XviD", "mpeg2": "MPEG-2", "vc1": "VC-1",
     }
-    codec = (re.sub(r"[._ -]", "", codec) or item.detected_video_codec
+    codec = (re.sub(r"[._ -]", "", codec) or report_codec or item.detected_video_codec
              or video_codecs.get(attrs.norm(attributes.get("Codec vidéo", "")), ""))
-    depth = token(r"\b(?:8|10|12)[._ -]?bits?\b")
+    depth = report_depth or token(r"\b(?:8|10|12)[._ -]?bits?\b")
     depth = re.sub(r"[._ -]", "", depth).lower()
     if depth.endswith("bit"):
         depth += "s"
@@ -1693,7 +1704,9 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         "flac": "FLAC", "opus": "Opus", "mp3": "MP3",
     }
     audio_pattern = r"AC3|DDP|DTS|TRUEHD|THD|ATMOS|AAC|FLAC|OPUS|MP3"
-    if not any(re.search(audio_pattern, tag, re.I) for tag in technical_tags):
+    if mixed_audio:
+        technical_tags = [tag for tag in technical_tags if not re.search(audio_pattern, tag, re.I)]
+    elif not any(re.search(audio_pattern, tag, re.I) for tag in technical_tags):
         known_audio = set()
         for label in item.attribute_labels:
             if not label.startswith("Codec audio : "):
@@ -1703,7 +1716,9 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             audio = audio_codecs.get(attrs.norm(value))
             if audio:
                 known_audio.add(audio)
-        if len(known_audio) == 1:
+        if report_audio:
+            technical_tags.append(report_audio)
+        elif len(known_audio) == 1:
             technical_tags.append(next(iter(known_audio)))
     if not team and pack_names:
         common_team = consensus([match[1] if (re.search(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I) and (match := re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", name))) else "" for name in pack_names])
@@ -1746,7 +1761,7 @@ def pack_attribute_hints(meta: TorrentMeta, title: str, *, series_pack: bool = T
 
     source_patterns = (
         (r"(?i)\buhd[._ -]+blu[._ -]?ray\b", "UHD BluRay"),
-        (r"(?i)\bblu[._ -]?ray[._ -]+remux\b", "BluRay Remux"),
+        (REMUX_SOURCE_PATTERN, "BluRay Remux"),
         (BLURAY_SOURCE_PATTERN, "BluRay"),
         (r"(?i)\bweb[._ -]?dl\b", "WEB-DL"),
         (r"(?i)\bweb[._ -]?rip\b", "WEBRip"),
@@ -1911,8 +1926,11 @@ def resolve_attributes(
         hints["decoupage"] = pack_kind
     elif category and category.slug == "series" and meta is not None and not meta.multi_file and tmdb.parse_release_name(title).episode is not None:
         hints["decoupage"] = "Épisode"
-    if (meta is None or not meta.multi_file) and re.search(BLURAY_SOURCE_PATTERN, title):
-        hints["source"] = "BluRay"
+    if meta is None or not meta.multi_file:
+        if re.search(REMUX_SOURCE_PATTERN, title):
+            hints["source"] = "BluRay Remux"
+        elif re.search(BLURAY_SOURCE_PATTERN, title):
+            hints["source"] = "BluRay"
     if category and category.slug in {"films", "series"}:
         if meta is None or not meta.multi_file:
             resolutions = set(re.findall(r"(?i)\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b", title.lower()))
@@ -1930,7 +1948,11 @@ def resolve_attributes(
             if not name_hint or any(vid in group.values for vid in ids):
                 continue
             canonical = _slug(name_hint).replace("-", "")
-            aliases = {canonical, "4k2160p"} if canonical == "2160p" else {canonical}
+            aliases = {canonical}
+            if canonical == "2160p":
+                aliases.add("4k2160p")
+            elif canonical == "blurayremux":
+                aliases.add("remux")
             matches = [
                 (vid, name) for vid, (slug, name) in group.values.items()
                 if aliases.intersection((slug.replace("-", ""), _slug(name).replace("-", "")))
@@ -2168,7 +2190,26 @@ def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Op
     if item.nfo is not None:
         sources.append(("NFO", attrs.features_from_nfo(attrs.read_nfo_text(item.nfo))))
     sources.append(("nom", attrs.features_from_text(f"{item.meta.name} {item.path.stem}")))
-    return attrs.match_groups(category.groups, sources)
+    detection = attrs.match_groups(category.groups, sources)
+    if category.slug != "films" or item.meta.multi_file:
+        return detection
+
+    parent = (item.origin_path or item.path).parent.name
+    hints = attrs.release_folder_features(parent)
+    groups = [group for group in category.groups if group.slug in hints]
+    suggested = attrs.Detection()
+    for group in groups:
+        match = attrs.match_groups([group], [("dossier", [hints[group.slug]])])
+        suggested.by_group.update(match.by_group)
+        suggested.sources.update(match.sources)
+    if any(detection.by_group[group] != values for group, values in suggested.by_group.items()
+           if group in detection.by_group):
+        return detection
+    for group, values in suggested.by_group.items():
+        if group not in detection.by_group:
+            detection.by_group[group] = values
+            detection.sources.update({value: suggested.sources[value] for value in values})
+    return detection
 
 
 def build_preview(
@@ -3314,8 +3355,12 @@ def send_item(
         else:
             counter, label = "sent", f"en ligne (id {torrent_id})"
         suffix = f" — avertissements : {', '.join(map(str, warnings))}" if warnings else ""
-        suffix += _tmdb_summary(tmdb_info)
-        return SendResult(counter, state_status, f"✓ {label}{suffix}", ", ".join(map(str, warnings)),
+        tmdb_summary = _tmdb_summary(tmdb_info)
+        suffix += tmdb_summary
+        report_message = ", ".join(map(str, warnings))
+        if "tmdb_non_applique" in warnings and tmdb_summary:
+            report_message += tmdb_summary
+        return SendResult(counter, state_status, f"✓ {label}{suffix}", report_message,
                           torrent_id, status, response)
 
     if status == 409 and _existing_is_own(response):

@@ -1,6 +1,15 @@
-## Veldra Upload 2.5.0
+## Veldra Upload 2.5.2
+
+- En mode guidé, choisissez une vidéo, un torrent ou un dossier sur la seedbox. Si le torrent de la vidéo existe déjà, Veldra le reprend. Après une création sur la seedbox, l’analyse démarre automatiquement.
+- Pour un film, les indications techniques cohérentes du dossier parent complètent les attributs manquants. Le fichier et son rapport technique restent prioritaires.
+- La proposition de titre reprend les données vérifiées du rapport, notamment la profondeur de couleur, le codec audio commun, la configuration des canaux et la variante française lorsqu’elle est explicitement indiquée. Un rapport qui indique plusieurs codecs audio ne donne pas de mention audio unique dans le titre.
+- Le marqueur REMUX est conservé dans le titre et reconnu comme source BluRay Remux.
+
+## Veldra Upload 2.5.1
 
 - Lorsqu’une fiche TMDB est identifiée, Veldra Upload affiche les versions déjà présentes et signale une correspondance technique avant l’envoi.
+
+## Veldra Upload 2.5.0
 
 - Le mode guidé est de retour. À l’accueil, choisissez un dossier sur votre PC ou sur la seedbox. Si un dossier contient un seul fichier vidéo identifiable, l’application le présélectionne pour la création du torrent.
 - L’analyse améliore la détection des pistes, des codecs et du marqueur MULTi dans le titre. Pour les packs, le rapport technique peut décrire plusieurs profils de fichiers.

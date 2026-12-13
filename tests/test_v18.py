@@ -38,6 +38,42 @@ GROUPS = [
 
 
 class FeatureTests(unittest.TestCase):
+    def test_release_folder_completes_only_compatible_film_attributes(self):
+        catalog = core.Catalog(has_attribute_info=True)
+        catalog.add(core.Category(1, "films", "Films", groups=[
+            group(1, "resolution", {11: "4K / 2160p", 12: "1080p"}),
+            group(2, "source", {21: "BluRay", 22: "WEBRip"}),
+            group(3, "codec-video", {31: "x265 / HEVC"}),
+            group(4, "langue-audio", {41: "MULTi"}),
+        ]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "Harry Potter et la Chambre des secrets (2002).mkv"
+            media.write_bytes(b"video")
+            torrent = create.create_torrent(media, root, "", private=True).path
+            release = "Harry.Potter.Collection.2001-2011.MULTI.2160p.BluRay.HEVC.E-AC-3.5.1"
+            origin = Path("sftp:/films") / release / torrent.name
+            nfo = torrent.with_suffix(".nfo")
+            nfo.write_text("Vidéo : HEVC · 3840 × 2160", encoding="utf-8")
+            config = core.Config()
+            item = core.build_preview(config, torrent, Path(torrent.name), {}, "films", catalog, origin_path=origin)
+            self.assertEqual(set(item.attribute_ids), {11, 21, 31})
+            self.assertIn("Source : BluRay (auto, dossier)", item.attribute_labels)
+
+            nfo.write_text("Source : WEBRip\nVidéo : HEVC · 3840 × 2160", encoding="utf-8")
+            item = core.build_preview(config, torrent, Path(torrent.name), {}, "films", catalog, origin_path=origin)
+            self.assertEqual(set(item.attribute_ids), {11, 22, 31})
+
+            nfo.write_text("Vidéo : HEVC · 1920 × 1080", encoding="utf-8")
+            item = core.build_preview(config, torrent, Path(torrent.name), {}, "films", catalog, origin_path=origin)
+            self.assertEqual(set(item.attribute_ids), {12, 31})
+
+    def test_release_folder_requires_unambiguous_technical_markers(self):
+        for folder in ("film 4k", "Films.2160p.BluRay", "Film.2160p.BluRay.WEBRip.HEVC",
+                       "Film.2160p.1080p.BluRay.HEVC"):
+            with self.subTest(folder=folder):
+                self.assertEqual(attrs.release_folder_features(folder), {})
+
     def test_nfo_resolution_from_video_dimensions(self):
         self.assertIn("480p", attrs.features_from_nfo("Vidéo : AVC · 720 × 480 · 23.976 FPS\nAudio 1 : fra · AAC"))
         self.assertIn("576p", attrs.features_from_nfo("Video\nFormat : AVC\nWidth : 720 pixels\nHeight : 576 pixels\nScan type : Progressive\nAudio\nFormat : AAC"))

@@ -168,7 +168,16 @@ jobs:
       - name: Préparer les fichiers
         run: |
           mkdir -p release
-          cp artifacts/* release/
+          for asset in veldra-upload-linux-x86_64 veldra-upload-linux-x86_64.tar.gz \
+            veldra-upload-windows-x86_64.exe veldra-upload-windows-x86_64.zip \
+            veldra-upload-windows-x86_64-demarrage-rapide.zip; do
+            source=$(find artifacts -type f -name "$asset" -print -quit)
+            if [ -z "$source" ]; then
+              echo "::error::Fichier de release manquant ($asset)"
+              exit 1
+            fi
+            cp "$source" "release/$asset"
+          done
           chmod +x release/veldra-upload-linux-x86_64
           cp config.example.json uploads.example.csv release/
           cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt

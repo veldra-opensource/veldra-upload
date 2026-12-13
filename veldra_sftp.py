@@ -331,7 +331,7 @@ class SftpSession:
             raise SftpError("Un fichier joint dépasse la taille autorisée.")
         return data
 
-    def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int = 0, *, cancel=None) -> list[Path]:
+    def stage_torrents(self, folder: str, destination: Path, recursive: bool, limit: int = 0, *, cancel=None, names=None) -> list[Path]:
         """Copie uniquement les métadonnées .torrent et leurs annexes associées."""
         root = self.directory(folder)
         staged: list[Path] = []
@@ -368,7 +368,7 @@ class SftpSession:
             for entry in regular:
                 if limit and len(staged) >= limit:
                     return
-                if not entry.filename.lower().endswith(".torrent"):
+                if not entry.filename.lower().endswith(".torrent") or (names and (parts or entry.filename not in names)):
                     continue
                 target = copy(parts + (entry.filename,), 2 * 1024 * 1024)
                 staged.append(target)

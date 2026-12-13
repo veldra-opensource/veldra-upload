@@ -289,6 +289,34 @@ class BackendTests(unittest.TestCase):
             "une valeur inconnue doit ramener au guide, jamais à un écran vide",
         )
 
+    def test_guided_remote_creation_analyzes_only_the_created_torrent(self) -> None:
+        backend, events = self.make_backend()
+        name = next(p.name for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
+        output = "sftp:/torrents"
+        parent = "sftp:/films"
+        backend.creating = True
+        backend.tool_busy = "create"
+        backend.seedbox = Mock()
+
+        def stage_torrents(folder, destination, recursive, limit, cancel, *, names):
+            self.assertEqual((folder, recursive, limit, names), ("/torrents", False, 0, {name}))
+            staged = destination / name
+            staged.write_bytes((self.torrents / name).read_bytes())
+            return [staged]
+
+        backend.seedbox.stage_torrents.side_effect = stage_torrents
+        with patch.object(backend, "save_prefs"), patch.object(self.desktop.outils, "resolve_client_folder", return_value=""):
+            backend._handle("remote_create_done", (
+                [name], [], output, parent, False, {"seed_mode": "off", "tmdb_mode": "off"},
+            ))
+            done = self.pump_until(backend, events, "scan_done")
+        self.assertEqual((done["total"], done["done"], done["invalid"]), (1, 1, 0))
+        self.assertTrue(next(e for e in events if e["type"] == "create_done")["auto_scan"])
+        self.assertEqual(next(e for e in events if e["type"] == "scan_started")["data_dir"], parent)
+        backend.seedbox.stage_torrents.assert_called_once()
+        backend.seedbox.save_torrent.assert_not_called()
+        backend._clear_stage()
+
     def test_scan_edit_and_publish_refused_offline(self) -> None:
         backend, events = self.make_backend()
         backend.startScan(json.dumps({"folder": str(self.torrents), "seed_mode": "off", "visibility": "all"}))

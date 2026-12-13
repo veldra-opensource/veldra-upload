@@ -389,6 +389,7 @@ function parentOf(path) {
     const sep = path.includes("\\") && !path.includes("/") ? "\\" : "/";
     const parts = path.split(sep);
     parts.pop();
+    if (parts.length === 1 && /^[a-z]:$/i.test(parts[0])) return parts[0] + sep;
     return parts.join(sep) || sep;
 }
 
@@ -407,17 +408,18 @@ function scanOptions() {
 }
 
 function startScan(folder = S.folder, overrides = {}) {
-    if (!folder) { toast("Choisissez d'abord le dossier qui contient vos .torrent.", "warn"); return; }
+    if (!folder) { toast("Choisissez d'abord le dossier qui contient vos .torrent.", "warn"); return false; }
     const dataFolder = overrides.data_dir || (S.data_dir_manual ? S.data_dir : folder);
     if ((isRemote(folder) || isRemote(dataFolder)) && !S.seedbox?.connected) {
         toast("Ce dossier est sur la seedbox : connectez-la d'abord.", "warn", [["Connecter", () => seedboxModal()]]);
-        return;
+        return false;
     }
     const guided = ui.screen === "guide";
     const options = scanOptions();
     if (guided) options.pack_kind = "";
     send("startScan", JSON.stringify({ ...options, ...overrides, folder, data_dir: dataFolder, guided }));
     S.tmdb_key_input = "";
+    return true;
 }
 
 function modeLine() {
@@ -965,6 +967,7 @@ function createModal({ source = "", each = false, output = "", integral = false 
             piece_size_mib: method === "rutorrent" ? $("#c-piece-size", m).value : "auto",
             private: $("#c-private").checked, without_announce: withoutAnnounce, announce: $("#c-announce").value.trim(),
         };
+        if (ui.screen === "guide" && isRemote(options.source)) options.guided_scan = scanOptions();
         if (withoutAnnounce) { send("createStart", JSON.stringify(options)); return; }
         const button = $(".btn--primary", m);
         button.disabled = true;
@@ -1087,6 +1090,7 @@ function seedboxEvent(e) {
 
 /* Petit explorateur distant pour choisir un dossier (ou un fichier) de la seedbox. */
 function pickRemote(title, start, files = false) {
+    const both = files === "both";
     return new Promise((resolve) => {
         if (!S.seedbox?.connected) { seedboxModal(); resolve(""); return; }
         let path = isRemote(start) ? start : S.seedbox.home;
@@ -1097,7 +1101,10 @@ function pickRemote(title, start, files = false) {
             body: `<div class="rpick"><div class="rpick__bar"><button type="button" class="icon-btn" id="r-up" title="Dossier parent">${icon("up")}</button><select class="input rpick__path" id="r-location" aria-label="Naviguer vers un dossier parent"></select></div>
                 <span class="rpick__path" id="r-path"></span>
                 <ul class="rpick__list" id="r-list"></ul></div>`,
-            actions: [["Annuler"], [files ? "Choisir ce fichier" : "Choisir ce dossier", () => { if (btn.disabled) return false; resolve(files ? chosen : path); }, "primary"]],
+            actions: [["Annuler"], [files && !both ? "Choisir ce fichier" : "Choisir ce dossier", () => {
+                if (btn.disabled) return false;
+                resolve(both ? { path: chosen || path, file: Boolean(chosen) } : files ? chosen : path);
+            }, "primary"]],
         });
         const btn = $(".btn--primary", m);
         const load = async (target) => {
@@ -1112,7 +1119,8 @@ function pickRemote(title, start, files = false) {
             locations.innerHTML = crumbs.map((crumb) =>
                 `<option value="${esc(crumb.path)}"${crumb.path === path ? " selected" : ""}>${esc(crumb.label)}</option>`).join("");
             locations.onchange = () => load(locations.value);
-            btn.disabled = files || Boolean(data.error);
+            btn.disabled = (files && !both) || Boolean(data.error);
+            if (both) btn.textContent = "Choisir ce dossier";
             const entries = (data.entries || []).filter((x) => x.dir || files);
             $("#r-list", m).innerHTML = data.error ? `<li class="files__empty">${esc(data.error)}</li>` :
                 entries.length ? entries.map((x, i) => `<li class="f f--${x.kind}" data-i="${i}">${icon(x.dir ? "folder" : x.kind)}<span>${esc(x.name)}</span><small>${x.dir ? "" : humanSize(x.size)}</small></li>`).join("")
@@ -1127,7 +1135,19 @@ function pickRemote(title, start, files = false) {
             }
             $$("#r-list .f", m).forEach((li) => {
                 const x = entries[Number(li.dataset.i)];
-                li.onclick = () => { if (x.dir) { if (!files) { $$("#r-list .f", m).forEach((o) => o.classList.toggle("is-sel", o === li)); path = x.path; $("#r-path", m).textContent = path.slice(5); } } else { chosen = x.path; btn.disabled = false; $$("#r-list .f", m).forEach((o) => o.classList.toggle("is-sel", o === li)); } };
+                li.onclick = () => {
+                    if (x.dir && files && !both) return;
+                    $$("#r-list .f", m).forEach((o) => o.classList.toggle("is-sel", o === li));
+                    if (x.dir) {
+                        chosen = "";
+                        path = x.path;
+                        $("#r-path", m).textContent = path.slice(5);
+                    } else {
+                        chosen = x.path;
+                        btn.disabled = false;
+                    }
+                    if (both) btn.textContent = chosen ? "Choisir ce fichier" : "Choisir ce dossier";
+                };
                 li.ondblclick = () => { if (x.dir) load(x.path); };
             });
             $("#r-up", m).disabled = !data.parent;
@@ -2205,7 +2225,7 @@ function onEvent(e) {
         closeModal(m);
         if (e.cancelled) toast("Création annulée. Les fichiers médias sont conservés.", "ok");
         if (e.errors.length) alertModal("Certains .torrent n'ont pas été créés", e.errors.join("\n"));
-        if (e.made) modal({
+        if (e.made && !e.auto_scan) modal({
             title: `${e.made} .torrent créé${e.made > 1 ? "s" : ""}`,
             body: `<p>Dans <strong>${esc(displayPath(e.output))}</strong>. Les analyser maintenant ?</p>`,
             actions: [["Plus tard"], ["Analyser", () => {
@@ -2301,7 +2321,7 @@ function onEvent(e) {
    `publish` — et n'en change que la mise en scène. Le bureau reste
    accessible à tout moment par le mode expert, sans rien perdre. */
 
-const G = { phase: "open", busy: "", progress: 0, label: "", summary: null, offerClient: false };
+const G = { phase: "open", busy: "", progress: 0, label: "", summary: null, offerClient: false, createdScan: "" };
 
 /** Accord simple : « 1 fichier analysé », « 3 fichiers analysés ». */
 function plural(n, one, many) { return `${n} ${n > 1 ? many : one}`; }
@@ -2332,7 +2352,13 @@ function guideEvent(e) {
     switch (e.type) {
     case "alert":
         if (G.phase !== "work") return false;
-        guideError(e.title, e.message);
+        if (G.createdScan) {
+            const output = G.createdScan;
+            G.createdScan = "";
+            guideError(e.title, `${e.message}\nTorrent créé dans ${displayPath(output)}.`);
+        } else {
+            guideError(e.title, e.message);
+        }
         return true;
     case "scan_started":
         ui.rows.clear(); ui.order = [];
@@ -2356,6 +2382,15 @@ function guideEvent(e) {
         return true;
     case "scan_done":
         G.busy = "";
+        if (G.createdScan) {
+            const output = G.createdScan;
+            G.createdScan = "";
+            if (!e.cancelled && e.total === 0) {
+                guideError("Torrent introuvable à l’analyse",
+                    `Vérifiez que le fichier .torrent est toujours dans ${displayPath(output)}.`);
+                return true;
+            }
+        }
         // Aucun .torrent : le dossier contient sans doute les médias eux-mêmes.
         // On propose de les créer plutôt que d'annoncer un échec.
         G.phase = (!e.cancelled && e.total === 0 && ui.scanFolder) ? "create" : "report";
@@ -2390,8 +2425,17 @@ function guideEvent(e) {
         }
         if (e.errors && e.errors.length) alertModal("Certains .torrent n'ont pas été créés", e.errors.join("\n"));
         if (e.made) {
-            // On enchaîne sans demander : c'est tout l'intérêt du mode guidé.
-            startScan(e.output, { data_dir: e.data_parent || e.output, created_files: e.files || [], recursive: false });
+            G.createdScan = e.output;
+            G.phase = "work";
+            G.busy = "scan";
+            G.progress = 0;
+            G.label = "Ouverture du torrent créé…";
+            renderGuide();
+            if (!e.auto_scan && !startScan(e.output, { data_dir: e.data_parent || e.output, created_files: e.files || [], recursive: false })) {
+                G.createdScan = "";
+                guideError("Torrent créé, analyse indisponible",
+                    `Le torrent est dans ${displayPath(e.output)}. Ouvrez-le pour reprendre la préparation.`);
+            }
         } else {
             G.phase = "open";
             renderGuide();
@@ -2490,8 +2534,8 @@ function guideOpenHtml() {
         ["Prépare la mise en seed", "avec un client BitTorrent configuré"],
     ];
     return `<div>
-            <h1 class="guide__title">Ouvrez le dossier à publier.</h1>
-            <p class="guide__lead">Mettez-y tout ce que vous voulez envoyer, films, séries, n'importe quel mélange. Veldra fait le reste et ne vous posera que les questions auxquelles il ne peut pas répondre seul.</p>
+            <h1 class="guide__title">Ouvrez un fichier ou un dossier.</h1>
+            <p class="guide__lead">Choisissez une vidéo, un fichier .torrent ou un dossier contenant les fichiers à publier.</p>
         </div>
         <button type="button" class="guide__drop" id="g-pick">
             ${icon("folder")}
@@ -2499,8 +2543,9 @@ function guideOpenHtml() {
             <span>Veldra reconnaît les .torrent comme les fichiers vidéo</span>
         </button>
         <div class="guide__row">
+            <button type="button" class="btn btn--ghost" id="g-file">Fichier sur ce PC…</button>
             ${S.seedbox?.connected
-                ? `<button type="button" class="btn btn--ghost" id="g-remote">${icon("server")}Dossier sur la seedbox</button>
+                ? `<button type="button" class="btn btn--ghost" id="g-remote">${icon("server")}Fichier ou dossier sur la seedbox…</button>
                    <span class="guide__hint">${esc(S.seedbox.label || "Seedbox")} connectée.</span>`
                 : `<button type="button" class="btn btn--ghost" id="g-seedbox">${icon("server")}Connecter une seedbox</button>
                    <span class="guide__hint">Pour publier depuis un serveur distant plutôt que depuis ce PC.</span>`}
@@ -2696,10 +2741,41 @@ function guideWire() {
         scanChosenFolder(chosen);
     };
     const pickSeedbox = async () => {
-        const chosen = await pickRemote("Seedbox : dossier à publier", S.seedbox?.home || "");
-        scanChosenFolder(chosen);
+        const chosen = await pickRemote("Seedbox : fichier ou dossier à publier", S.seedbox?.home || "", "both");
+        if (chosen?.file) await prepareFile(chosen.path);
+        else scanChosenFolder(chosen?.path);
+    };
+    const prepareFile = async (file, directory) => {
+        if (!file) return;
+        const folder = parentOf(file);
+        const name = file.split(/[\\/]/).pop();
+        const isTorrent = /\.torrent$/i.test(name);
+        let torrentName = isTorrent ? name : "";
+        if (!isTorrent) {
+            const data = directory || await listDirectory(folder);
+            if (data.error) {
+                alertModal("Dossier inaccessible", data.error);
+                return;
+            }
+            const expected = name.toLowerCase() + ".torrent";
+            torrentName = (data.entries || []).find((entry) => !entry.dir && entry.name.toLowerCase() === expected)?.name;
+            if (!torrentName && data.truncated) {
+                alertModal("Liste de fichiers incomplète", "Ouvrez directement le fichier .torrent existant pour l’analyser.");
+                return;
+            }
+        }
+        if (!torrentName) {
+            createModal({ source: file, output: folder });
+            return;
+        }
+        const options = { created_files: [torrentName], recursive: false, limit: 0 };
+        if (!isTorrent) options.data_dir = folder;
+        if (startScan(folder, options)) {
+            G.createdScan = folder;
+        }
     };
     on("#g-pick", pickLocal);
+    on("#g-file", async () => prepareFile(await call("pickFile", "Fichier à publier", "Tous les fichiers (*)")));
     on("#g-other", () => {
         const open = (pick) => {
             closeModal(chooser);
@@ -2707,8 +2783,8 @@ function guideWire() {
             return false;
         };
         const chooser = modal({
-            title: "Changer de dossier",
-            body: "<p>Où se trouve le dossier à publier ?</p>",
+            title: "Changer de fichier ou de dossier",
+            body: "<p>Où se trouve le contenu à publier ?</p>",
             actions: [["Annuler"], ["Ce PC…", () => open(pickLocal)], ["Seedbox…", () => open(pickSeedbox), "primary"]],
         });
     });
@@ -2720,7 +2796,8 @@ function guideWire() {
             const data = await listDirectory(folder);
             if (!button.isConnected) return;
             const movie = data.error || data.truncated ? "" : suggestedMovieFile(data.entries || []);
-            createModal({ source: movie || folder, output: folder });
+            if (movie) await prepareFile(movie, data);
+            else createModal({ source: folder, output: folder });
         } finally {
             button.disabled = false;
         }
