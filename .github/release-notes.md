@@ -1,6 +1,8 @@
-## Veldra Upload 2.5.0
+## Veldra Upload 2.5.1
 
 - Lorsqu’une fiche TMDB est identifiée, Veldra Upload affiche les versions déjà présentes et signale une correspondance technique avant l’envoi.
+
+## Veldra Upload 2.5.0
 
 - Le mode guidé est de retour. À l’accueil, choisissez un dossier sur votre PC ou sur la seedbox. Si un dossier contient un seul fichier vidéo identifiable, l’application le présélectionne pour la création du torrent.
 - L’analyse améliore la détection des pistes, des codecs et du marqueur MULTi dans le titre. Pour les packs, le rapport technique peut décrire plusieurs profils de fichiers.
