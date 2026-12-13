@@ -9,7 +9,9 @@ tout l'écosystème QML (Quick 3D, graphiques, contrôles…) dont Veldra Upload
 ne se sert pas : on ne garde que les bibliothèques dont WebEngine dépend
 réellement, et les langues français et anglais de Chromium.
 """
+import os
 import re
+import ssl
 import sys
 from pathlib import Path
 
@@ -17,13 +19,15 @@ ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - fourni par PyInstaller
 
 webview2 = ROOT / "build" / "webview2"
 webview2_files = [(str(path), "webview2") for path in webview2.iterdir()] if sys.platform == "win32" and webview2.is_dir() else []
+runtime_ca = Path(ssl.__file__).with_name("codex-rejected-cas.pem")
+runtime_ca_files = [(str(runtime_ca), ".")] if runtime_ca.is_file() else []
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "veldra_upload.py")],
     pathex=[str(ROOT)],
     # Outils Node de préparation (envoi aux clients BitTorrent, NFO FFmpeg) :
     # lancés avec le Node.js du système, embarqués avec leurs dépendances.
-    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files,
+    datas=[(str(ROOT / "veldra_ui"), "veldra_ui"), (str(ROOT / "preparation"), "preparation")] + webview2_files + runtime_ca_files,
     hiddenimports=["veldra_upload_gui", "veldra_update", "veldra_desktop", "veldra_system", "veldra_applogin",
                    "veldra_sftp", "veldra_sftp_gui", "veldra_rutorrent", "veldra_profiles", "veldra_outils",
                    # Importés seulement à l'ouverture de la fenêtre de renommage.
@@ -79,13 +83,15 @@ a.binaries = [b for b in a.binaries if keep(b)]
 a.datas = [d for d in a.datas if keep(d)]
 
 pyz = PYZ(a.pure)  # noqa: F821
+onedir = sys.platform == "win32" and os.environ.get("VELDRA_BUILD_ONEDIR") == "1"
 
 exe = EXE(  # noqa: F821
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
+    [] if onedir else a.binaries,
+    [] if onedir else a.datas,
     [],
+    exclude_binaries=onedir,
     name="veldra-upload",
     icon=str(ROOT / "veldra_ui" / "icone.ico") if sys.platform.startswith("win") else None,
     console=False if sys.platform.startswith("win") else True,
@@ -93,3 +99,8 @@ exe = EXE(  # noqa: F821
     strip=not sys.platform.startswith("win"),
     runtime_tmpdir=None,
 )
+
+if onedir:
+    collect = COLLECT(  # noqa: F821
+        exe, a.binaries, a.datas, name="Veldra-Upload-Demarrage-Rapide", upx=False,
+    )

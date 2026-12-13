@@ -1,3 +1,10 @@
+## Veldra Upload 2.5.0
+
+- Le mode guidé est de retour. À l’accueil, choisissez un dossier sur votre PC ou sur la seedbox. Si un dossier contient un seul fichier vidéo identifiable, l’application le présélectionne pour la création du torrent.
+- L’analyse améliore la détection des pistes, des codecs et du marqueur MULTi dans le titre. Pour les packs, le rapport technique peut décrire plusieurs profils de fichiers.
+- Le bilan donne accès aux dépôts en attente et à l’envoi vers le client BitTorrent. Pour ruTorrent, la taille des pièces peut être automatique ou réglée sur 8, 16 ou 32 Mio.
+- Le ZIP Windows à démarrage rapide conserve les dépendances dans le dossier `_internal`. Extrayez tout le ZIP et ouvrez `veldra-upload.exe` depuis le dossier extrait. L’exécutable autonome reste disponible dans la release.
+
 ## Veldra Upload 2.2.0
 
 - **Le mode guidé n'est plus proposé.** Il lui manque encore trop de ce que le bureau sait faire — réglages, outils, corrections manuelles — et une version incomplète coûte plus à ses utilisateurs qu'elle ne leur épargne. L'application s'ouvre donc toujours sur le bureau. Le travail continue à part et reviendra quand il tiendra la comparaison.

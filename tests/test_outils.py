@@ -18,11 +18,12 @@ class RemotePathTests(unittest.TestCase):
             season = Path(tmp) / "Dragon Ball" / "Season 01"
             season.mkdir(parents=True)
             names = [f"Dragon.Ball.E{i:03d}.MULTi.BDRip.mkv" for i in range(1, 154)]
+            names[-1] = "Dragon.Ball.E153.MULTi.BDRip.mp4"
             meta = SimpleNamespace(root_name="Dragon Ball", multi_file=True, padding_indexes=[], files=[((season.name, name), 100) for name in names])
             (season / (names[0] + ".nfo")).write_text("Vidéo : AVC · 720 × 480", encoding="utf-8")
-            self.assertEqual(outils.sample_pack_nfo(meta, tmp), ["480p"])
+            self.assertEqual(outils.sample_pack_nfo(meta, tmp), ["480p", "multi"])
             (season / (names[-1] + ".nfo")).write_text("Vidéo : AVC · 1280 × 720", encoding="utf-8")
-            self.assertEqual(outils.sample_pack_nfo(meta, tmp), ["variable"])
+            self.assertEqual(outils.sample_pack_nfo(meta, tmp), ["variable", "multi"])
 
     def test_creation_inventory_includes_nested_seasons_without_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

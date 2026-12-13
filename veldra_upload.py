@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.2.0"
+__version__ = "2.5.0"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1028,7 +1028,8 @@ def upload_torrent(
         raise OSError(str(exc)) from exc
 
     content_type, body = _multipart(fields, files)
-    url = config.base_url + "/api/v1/torrents"
+    endpoint = "/api/v1/torrents/en-attente" if extra.get("_force_pending") else "/api/v1/torrents"
+    url = config.base_url + endpoint
 
     # Vrai dès qu'une tentative a pu être traitée par le serveur sans que l'on
     # sache comment (5xx d'un proxy, délai dépassé en attendant la réponse) :
@@ -1496,6 +1497,15 @@ def pack_episode_map(meta: TorrentMeta) -> dict[int, set[int]]:
     return episodes
 
 
+def season_range(title: str) -> Optional[tuple[int, int]]:
+    match = re.search(r"(?i)(?<![a-z0-9])S(\d{1,2})\s*-\s*S(\d{1,2})(?![a-z0-9])", title)
+    if match:
+        first, last = map(int, match.groups())
+        if 1 <= first < last:
+            return first, last
+    return None
+
+
 def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None, *, series_ended: bool = False) -> str:
     """Never claim a complete season from its name or number of files alone."""
     videos = pack_videos(meta)
@@ -1526,7 +1536,7 @@ def infer_series_pack(meta: TorrentMeta, title: str, season_counts=None, *, seri
             return "Saison complète"
         if count and episodes.get(season):
             return "Pack en cours"
-    if len(seasons) > 1:
+    if len(seasons) > 1 or season_range(title):
         return "Plusieurs saisons"
     if re.search(r"(?i)\b(?:saison[._ -]+(?:\d{1,2}[._ -]+)?compl[eè]te|complete[._ -]+season|S\d{1,2}[._ -]+(?:complete|compl[eè]te))\b", title):
         return "Saison complète"
@@ -1562,6 +1572,8 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             marker = "INTEGRALE"
         elif attributes.get("Découpage") == "Saison complète" and item.meta and len(seasons := pack_seasons(item.meta)) == 1:
             marker = f"S{next(iter(seasons)):02d}"
+        elif span := season_range(original):
+            marker = f"S{span[0]:02d}-S{span[1]:02d}"
         elif parsed.season:
             marker = f"S{parsed.season:02d}"
             if parsed.episode:
@@ -1582,7 +1594,12 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         return consensus([match[0] if (match := re.search(pattern, name, re.I)) else "" for name in pack_names])
 
     language = token(r"\b(?:MULTi|VF2|FRENCH)[._ -](?:MULTi|VF2|TRUEFRENCH|VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
-    if language:
+    audio_labels = [label.split(" : ", 1)[1] for label in item.attribute_labels if label.startswith("Langue audio : ")]
+    detected_multi = getattr(item, "existing_nfo_info", {}).get("audio", "").casefold() == "multi"
+    explicit_audio = any(re.search(r"\((?:manuel|csv|règle)(?:[,)]|$)", label, re.I) for label in audio_labels)
+    if detected_multi and not explicit_audio and (not language or language.casefold() == "vo"):
+        language = "MULTi"
+    elif language:
         language = re.sub(r"\bMULTI\b", "MULTi", re.sub(r"[._ -]", ".", language.upper()))
     else:
         language = attributes.get("Langue audio", "").split(" (", 1)[0]
@@ -1596,11 +1613,28 @@ def suggest_veldra_title(item: PreviewItem) -> str:
               "blurayremux": "BluRay.REMUX", "bdrip": "BDRip",
               "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(source_key, "")
     codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC)\b")
-    codec = re.sub(r"[._ -]", "", codec) or item.detected_video_codec
+    video_codecs = {
+        "x265hevc": "x265", "x264h264": "x264", "hevc": "x265", "avc": "x264",
+        "x265": "x265", "x264": "x264", "av1": "AV1", "vp9": "VP9",
+        "xvid": "XviD", "mpeg2": "MPEG-2", "vc1": "VC-1",
+    }
+    codec = (re.sub(r"[._ -]", "", codec) or item.detected_video_codec
+             or video_codecs.get(attrs.norm(attributes.get("Codec vidéo", "")), ""))
+    depth = token(r"\b(?:8|10|12)[._ -]?bits?\b")
+    depth = re.sub(r"[._ -]", "", depth).lower()
+    if depth.endswith("bit"):
+        depth += "s"
     quality = re.search(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b", original, re.I)
     technical = original[quality.end():] if quality else ""
     team = re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", technical)
-    if team and team[1].casefold() in {"dl", "rip", "hd", "ac3", "remux"}:
+    def is_technical_suffix(value: str) -> bool:
+        return bool(re.fullmatch(
+            r"(?:dl|rip|hd|remux|480p|576p|720p|1080[pi]|1440p|2160p|"
+            r"x26[45]|h26[45]|hevc|avc|av1|vp9|aac|ac3|eac3|ddp|dts|flac|hdr10|8bits?|10bits?|12bits?)",
+            value, re.I,
+        ))
+
+    if team and is_technical_suffix(team[1]):
         team = None
     if team:
         technical = technical[:team.start()]
@@ -1612,16 +1646,34 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             return ".".join(dict.fromkeys(match[0].upper() for match in re.finditer(declared, name[marker.end():] if marker else "", re.I)))
         common_tags = consensus([tags_in_name(name) for name in pack_names])
         technical_tags = common_tags.split(".") if common_tags else []
+    audio_codecs = {
+        "ac3dd": "AC3", "eac3dd": "DDP", "dts": "DTS", "dtshdma": "DTS-HD.MA",
+        "dtsx": "DTS-X", "dolbytruehdatmos": "TrueHD.Atmos", "aac": "AAC",
+        "flac": "FLAC", "opus": "Opus", "mp3": "MP3",
+    }
+    audio_pattern = r"AC3|DDP|DTS|TRUEHD|THD|ATMOS|AAC|FLAC|OPUS|MP3"
+    if not any(re.search(audio_pattern, tag, re.I) for tag in technical_tags):
+        known_audio = set()
+        for label in item.attribute_labels:
+            if not label.startswith("Codec audio : "):
+                continue
+            value = label.split(" : ", 1)[1]
+            value = re.sub(r"\s*\((?:auto|manuel|csv|règle)(?:\s*,[^()]*)?\)$", "", value, flags=re.I)
+            audio = audio_codecs.get(attrs.norm(value))
+            if audio:
+                known_audio.add(audio)
+        if len(known_audio) == 1:
+            technical_tags.append(next(iter(known_audio)))
     if not team and pack_names:
         common_team = consensus([match[1] if (re.search(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I) and (match := re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", name))) else "" for name in pack_names])
-        if common_team.casefold() in {"dl", "rip", "hd", "ac3", "remux"}:
+        if is_technical_suffix(common_team):
             common_team = ""
     else:
         common_team = ""
     edition = [tag for tag in ("IMAX", "CUSTOM", "REPACK", "PROPER") if token(r"\b" + tag + r"\b")]
     platform = token(r"\b(?:AMZN|DSNP|NF|ATVP|HMAX)\b") if source.startswith("WEB") else ""
     remastered = "REMASTERED" if token(r"\bREMASTERED\b") else ""
-    parts = [title, marker, *edition, language, resolution, platform, source, remastered, *technical_tags, codec]
+    parts = [title, marker, *edition, language, resolution, platform, source, remastered, depth, *technical_tags, codec]
     proposed = ".".join(part for part in parts if part)
     release_group = team[1] if team else common_team
     return proposed + (f"-{release_group}" if release_group else "")
@@ -2052,6 +2104,7 @@ class PreviewItem:
     origin_path: Optional[Path] = None
     client_data_dir: str = ""
     technical_features: list[str] = field(default_factory=list)
+    tmdb_genres: list[str] = field(default_factory=list)
 
 
 def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Optional["attrs.Detection"]:
@@ -2415,6 +2468,7 @@ def apply_tmdb(
         item.tmdb_note = f"TMDB : aucune fiche pour « {parsed.query} »"
         return
 
+    item.tmdb_genres = match.genres
     item.extra["tmdb_id"] = match.tmdb_id
     if match.kind == "tv":
         item.tmdb_season_counts = match.season_counts
@@ -3148,6 +3202,10 @@ class SendResult:
     fatal: bool = False  # refus valable pour tout le lot : arrêter
 
 
+def append_description_note(description: str, note: str) -> str:
+    return "\n\n".join(part for part in (description.strip(), note.strip()) if part)
+
+
 def send_item(
     config: Config,
     item: PreviewItem,
@@ -3171,8 +3229,13 @@ def send_item(
         save_state(state_path, state)
 
     try:
+        note = item.extra.get("_description_note", "")
+        description = item.description
+        if note:
+            base_description = description or item.extra.get("_fallback_description", "")
+            description = append_description_note(base_description, note)
         status, response = upload_torrent(
-            config, meta, title, item.category_id, item.description, item.extra,
+            config, meta, title, item.category_id, description, item.extra,
             item.nfo, item.screenshots,
         )
     except TransportError as exc:

@@ -288,16 +288,24 @@ def features_from_nfo(text: str) -> list[str]:
         features = [f for f in features if f not in {"480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p"}]
         features.insert(0, next(iter(resolutions)))
     languages: set[str] = set()
+    ffmpeg_languages: set[str] = set()
+    aliases = {"fra": "fr", "fre": "fr", "eng": "en", "deu": "de", "ger": "de",
+               "spa": "es", "por": "pt", "ita": "it", "jpn": "ja"}
     in_audio = False
     for line in text.splitlines():
         stripped = line.strip()
+        track = re.match(r"Audio\s+\d+\s*:\s*([a-z]{2,3})(?:[-_][a-z0-9]+)*\s*·", stripped, re.I)
+        if track:
+            tag = track[1].lower()
+            ffmpeg_languages.add(aliases.get(tag, tag))
         if re.fullmatch(r"(?:General|Video|Audio|Text|Menu)(?: #\d+)?", stripped, re.I):
             in_audio = stripped.casefold().startswith("audio")
         elif in_audio:
             key, _, value = stripped.partition(":")
             if key.strip().casefold() == "language" and value.strip():
                 languages.add(norm(value))
-    if len(languages) > 1 and "multi" not in features:
+    if len(languages) > 1 or len(ffmpeg_languages - {"und", "zxx", "mul"}) > 1:
+        features = [feature for feature in features if feature != "multi"]
         features.insert(0, "multi")
     return features
 
@@ -361,6 +369,11 @@ def match_groups(groups: list[Any], features_by_source: list[tuple[str, list[str
         subtitle_group = norm(group.slug) in {"soustitres", "subtitle", "subtitles"}
         audio_language_group = norm(group.slug) in {"langueaudio", "langue", "audiolanguage"}
         for origin, features in features_by_source:
+            if audio_language_group and origin in {"NFO", "MediaInfo", "NFO échantillonné"} and "multi" in features and "multi" in lookup:
+                value_id = lookup["multi"]
+                chosen = [value_id]
+                detection.sources.setdefault(value_id, origin)
+                break
             for feature in features:
                 if subtitle_group and not feature.startswith("sub_"):
                     continue

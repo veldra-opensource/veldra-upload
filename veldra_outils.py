@@ -358,19 +358,22 @@ def resolve_client_folder(meta, candidates: list[str], seedbox=None, cancel=None
 
 
 def sample_pack_nfo(meta, data_dir: str, seedbox=None, cancel=None) -> list[str]:
-    """Quelques rapports associés aux épisodes, sans transférer la vidéo."""
+    """Échantillonne les rapports et les noms des épisodes, sans transférer la vidéo."""
     import veldra_attrs as attrs
     videos = sorted(core.pack_videos(meta))
     if not videos or not data_dir:
         return []
     indices = sorted({0, len(videos)//4, len(videos)//2, 3*len(videos)//4, len(videos)-1})
     resolutions = set()
+    audio_samples = []
+    audio_features = {"multi", "truefrench", "vfq", "vfi", "french", "vostfr", "vo"}
     remote = remote_path(data_dir)
     for index in indices:
         core.seed.check_cancel(cancel)
         parts = videos[index]
         prefix = ((meta.root_name,) + parts[:-1]) if meta.multi_file else ()
         name = parts[-1]
+        audio = set()
         for annex in (name + ".MediaInfo.nfo", name + ".nfo", Path(name).stem + ".nfo"):
             try:
                 if remote is not None:
@@ -384,13 +387,20 @@ def sample_pack_nfo(meta, data_dir: str, seedbox=None, cancel=None) -> list[str]
                     report = attrs.read_nfo_text(Path(data_dir).joinpath(*prefix, annex)) if core.is_safe_sidecar(Path(data_dir).joinpath(*prefix, annex), core.MAX_NFO_BYTES) else ""
                 if not report:
                     continue
-                found = set(attrs.features_from_nfo(report)) & {"480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p"}
+                features = set(attrs.features_from_nfo(report))
+                audio = audio or features & audio_features
+                found = features & {"480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p"}
                 if len(found) == 1:
                     resolutions.update(found)
+                if audio and len(found) == 1:
                     break
             except (OSError, ValueError, EOFError):
                 continue
-    return ["variable"] if len(resolutions) > 1 else sorted(resolutions)
+        audio_samples.append(audio or set(attrs.features_from_text(Path(name).stem)) & audio_features)
+    result = ["variable"] if len(resolutions) > 1 else sorted(resolutions)
+    if len(audio_samples[0]) == 1 and all(sample == audio_samples[0] for sample in audio_samples):
+        result.extend(sorted(audio_samples[0]))
+    return result
 
 
 def check_client_profile(profile: dict) -> dict:
@@ -410,7 +420,21 @@ def check_client_profile(profile: dict) -> dict:
             "password": str(profile.get("password") or "")}
 
 
-def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: str) -> str:
+def with_account_announces(raw: bytes, meta: "core.TorrentMeta", announces: list[str]) -> bytes:
+    """Réassemble l'enveloppe sans modifier les octets du dictionnaire info."""
+    from veldra_create import bencode
+
+    urls = list(dict.fromkeys([*(meta.announce_urls if not meta.private else []), *announces]))
+    spans: dict[str, tuple[int, int]] = {}
+    core._bdecode(raw, 0, spans)
+    start, end = spans["info"]
+    return (b"d8:announce" + bencode(urls[0])
+            + b"13:announce-list" + bencode([[url] for url in urls])
+            + b"4:info" + raw[start:end] + b"e")
+
+
+def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: str,
+                   announces: Optional[list[str]] = None) -> str:
     """Ajoute un .torrent au client, à l'arrêt ; retourne un résumé lisible."""
     meta = item.meta
     if meta is None:
@@ -420,16 +444,25 @@ def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: 
     raw = core.read_regular_file(item.path, core.MAX_TORRENT_BYTES)
     if hashlib.sha256(raw).hexdigest() != meta.file_digest:
         raise ValueError("torrent modifié depuis l'analyse : relancez l'analyse")
+    if announces is not None:
+        if not announces:
+            raise ValueError("Annonce Veldra indisponible. Récupérez le .torrent depuis le site pour le mettre en seed.")
+        raw = with_account_announces(raw, meta, announces)
+    checked_profile = check_client_profile(profile)
     response = run_node(base, "send-client.mjs", {
-        "profile": check_client_profile(profile), "folder": folder,
-        "torrent": base64.b64encode(raw).decode("ascii"), "hash": meta.info_hash, "digest": meta.file_digest,
-    }, timeout=720)
+        "profile": checked_profile, "folder": folder,
+        "torrent": base64.b64encode(raw).decode("ascii"), "hash": meta.info_hash, "digest": hashlib.sha256(raw).hexdigest(),
+    }, timeout=3600 if checked_profile["type"] == "rutorrent" else 720)
     if response.get("error"):
         raise ValueError(str(response["error"]))
     status = "déjà présent" if response.get("duplicate") else "ajouté"
     verification = response.get("verification")
     if verification == "started":
         status += ", vérifié et démarré"
+    elif verification == "start_unconfirmed":
+        status += ", fichiers vérifiés, démarrage non confirmé : vérifiez ruTorrent"
+    elif verification == "timeout":
+        status += ", vérification toujours en cours après 55 minutes : vérifiez ruTorrent"
     elif verification:
         status += ", vérification à terminer dans le client"
     elif not response.get("duplicate"):
@@ -438,9 +471,9 @@ def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: 
 
 
 def create_with_rutorrent(profile: dict, source: str, announce: str, progress: Callable[[], None],
-                          *, expected_size: Optional[int] = None, cancel=None) -> bytes:
+                          *, expected_size: Optional[int] = None, piece_kib: Optional[int] = None, cancel=None) -> bytes:
     return rutorrent.create_pack(check_client_profile(profile), source, announce, progress,
-                                 expected_size=expected_size, cancel=cancel)
+                                 expected_size=expected_size, piece_kib=piece_kib, cancel=cancel)
 
 
 # ---------------------------------------------------------------------------

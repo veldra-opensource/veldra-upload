@@ -57,7 +57,7 @@ jobs:
         shell: bash
         run: |
           version=$(python -c "import veldra_upload; print(veldra_upload.__version__)")
-          if [ "v$version" != "$TAG" ]; then
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::__version__ ($version) ne correspond pas au tag $GITHUB_REF_NAME"
             exit 1
           fi
@@ -112,6 +112,19 @@ jobs:
           "dist/${{ matrix.asset }}" --version
           "dist/${{ matrix.asset }}" --help > /dev/null
 
+      - name: Construire le ZIP Windows à démarrage rapide
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VELDRA_BUILD_ONEDIR: "1"
+        run: |
+          pyinstaller --noconfirm packaging/veldra-upload.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $folder = 'dist/Veldra-Upload-Demarrage-Rapide'
+          $process = Start-Process -FilePath "$folder/veldra-upload.exe" -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          Compress-Archive -Path $folder -DestinationPath 'dist/veldra-upload-windows-x86_64-demarrage-rapide.zip'
+
       # L'interface bureau doit pouvoir s'importer depuis l'exécutable (Qt
       # WebEngine et ses bibliothèques sont bien embarqués).
       - name: Vérifier l'interface bureau (Linux)
@@ -124,7 +137,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p pack
-          cp dist/veldra-upload-* pack/
+          cp "dist/${{ matrix.asset }}" pack/
           cp -r preparation pack/
           cp README.md LICENSE config.example.json uploads.example.csv pack/
           if [ "${{ runner.os }}" = "Linux" ]; then

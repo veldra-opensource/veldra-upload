@@ -1017,9 +1017,12 @@ class Backend(QObject):
         name = outils.CLIENT_TYPES.get(str(profile["type"]), "client")
         self.log(f"Envoi de {len(items)} torrent(s) à {name} ({folder or 'dossiers automatiques'})…")
         self.emit("tool_started", tool="client", count=len(items))
-        threading.Thread(target=self._client_worker, args=(items, profile, folder, name), daemon=True).start()
+        announces = None
+        if o.get("after_publish") is True:
+            announces = list(self.account.announce_urls) if self.account else []
+        threading.Thread(target=self._client_worker, args=(items, profile, folder, name, announces), daemon=True).start()
 
-    def _client_worker(self, items: list, profile: dict, folder: str, name: str) -> None:
+    def _client_worker(self, items: list, profile: dict, folder: str, name: str, announces=None) -> None:
         done = 0
         reason = ""
         for index, (item_id, item) in enumerate(items, start=1):
@@ -1031,7 +1034,8 @@ class Backend(QObject):
                     if not detected:
                         raise ValueError("dossier automatique introuvable : vérifiez les données ou choisissez un dossier manuel")
                     destination = outils.client_folder(detected, profile)
-                status = outils.send_to_client(base_dir(), item, profile, destination)
+                status = (outils.send_to_client(base_dir(), item, profile, destination, announces)
+                          if announces is not None else outils.send_to_client(base_dir(), item, profile, destination))
                 done += 1
                 self.queue.put(("log", (f"  {item.path.name} : {status}", "ok")))
             except (ValueError, OSError) as exc:
@@ -1119,6 +1123,17 @@ class Backend(QObject):
     def _nfo_worker(self, source: str, target: str) -> None:
         try:
             report = outils.media_report(base_dir(), source, self.seedbox)
+        except (ValueError, OSError, EOFError) as exc:
+            self.queue.put(("tool_done", ("nfo", f"Analyse impossible : {exc}", False)))
+            return
+
+        detected = report.get("detected", {})
+        audio = detected.get("langue-audio", [])
+        subtitles = detected.get("sous-titres", [])
+        codecs = self._nfo_codecs(str(report["description"]))
+        for group in codecs:
+            codecs[group] = sorted(set(codecs[group]) | set(detected.get(group, [])))
+        try:
             data = str(report["description"]).encode("utf-8")
             if len(data) > core.MAX_NFO_BYTES:
                 raise ValueError("Le rapport dépasse la taille maximale d’un NFO.")
@@ -1126,10 +1141,130 @@ class Backend(QObject):
             if remote_target is not None:
                 target = self.seedbox.save_nfo(remote_target, data)
             else:
-                Path(target).write_bytes(data)
-            self.queue.put(("tool_done", ("nfo", f"NFO enregistré : {target}", True)))
+                with Path(target).open("xb") as file:
+                    file.write(data)
+            message, ok = f"NFO enregistré : {target}", True
         except (ValueError, OSError, EOFError) as exc:
-            self.queue.put(("tool_done", ("nfo", f"NFO non créé : {exc}", False)))
+            message, ok = f"NFO non enregistré : {exc}", False
+        self.queue.put(("tool_done", ("nfo", message, ok, source, audio, subtitles, codecs)))
+
+    @staticmethod
+    def _nfo_video_paths(item) -> list[str]:
+        from pathlib import PurePosixPath
+
+        meta = item.meta
+        folder = item.client_data_dir
+        if meta is None or not folder:
+            return []
+        remote = outils.remote_path(folder)
+        root = PurePosixPath(remote) if remote is not None else Path(folder)
+        if meta.multi_file:
+            paths = [root.joinpath(meta.root_name, *parts) for parts in sorted(core.pack_videos(meta))]
+        else:
+            paths = [root / meta.root_name] if Path(meta.root_name).suffix.lower() in core.PACK_VIDEO_EXTENSIONS else []
+        return [outils.PREFIX + str(path) if remote is not None else str(path) for path in paths]
+
+    def _read_existing_nfo(self, item) -> dict:
+        from pathlib import PurePosixPath
+
+        source = next(iter(self._nfo_video_paths(item)), "")
+        remote = outils.remote_path(source)
+        paths = []
+        if source:
+            video = PurePosixPath(remote) if remote is not None else Path(source)
+            paths = [video.with_name(video.name + suffix) for suffix in (".nfo", ".MediaInfo.nfo")]
+            paths.append(video.with_suffix(".nfo"))
+        for path in paths:
+            try:
+                if remote is not None:
+                    with self.seedbox.lock:
+                        session = self.seedbox.require()
+                        data = session.read_bounded(str(path.parent), (path.name,), core.MAX_NFO_BYTES)
+                else:
+                    data = core.read_regular_file(path, core.MAX_NFO_BYTES)
+            except (OSError, EOFError, ValueError):
+                continue
+            return self._existing_nfo_info(data, video.name)
+        if item.nfo is not None:
+            try:
+                data = core.read_regular_file(item.nfo, core.MAX_NFO_BYTES)
+            except (OSError, ValueError):
+                return {"episode": item.nfo.name}
+            return self._existing_nfo_info(data, item.nfo.name)
+        return {}
+
+    @staticmethod
+    def _nfo_codecs(text: str) -> dict[str, list[str]]:
+        video_labels = {"x264": "x264 / H.264", "x265": "x265 / HEVC", "av1": "AV1"}
+        audio_labels = {"ac3": "AC3 / DD", "eac3": "E-AC3 / DD+", "dts": "DTS",
+                        "aac": "AAC", "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}
+        video = set()
+        audio = set()
+        section = ""
+        for line in text.splitlines():
+            line = line.strip()
+            heading = re.fullmatch(r"(General|Video|Audio|Text|Menu|Image)(?: #\d+)?", line, re.I)
+            if heading:
+                section = heading[1].casefold()
+                continue
+            ffmpeg = re.match(r"^(Vidéo|Audio)(?: +\d+)? *: *(.*)$", line, re.I)
+            mediainfo = re.match(r"^Format *: *(.*)$", line, re.I)
+            if ffmpeg:
+                fields = ffmpeg[2].split("·")
+                is_video = ffmpeg[1].casefold() == "vidéo"
+                value = fields[0] if is_video else fields[1] if len(fields) > 1 else ""
+            elif mediainfo and section in {"audio", "video"}:
+                is_video = section == "video"
+                value = mediainfo[1]
+            else:
+                continue
+            labels = video_labels if is_video else audio_labels
+            target = video if is_video else audio
+            tokens = set(core.attrs.features_from_text(value))
+            if "eac3" in tokens:
+                tokens.discard("ac3")
+            target.update(labels[token] for token in tokens if token in labels)
+        return {"codec-video": sorted(video), "codec-audio": sorted(audio)}
+
+    @staticmethod
+    def _existing_nfo_info(data: bytes, episode: str) -> dict:
+        text = data.decode("utf-8-sig", "replace")
+        # Le rapport FFmpeg de Veldra place le code langue avant le codec.
+        tags = re.findall(r"^Audio +\d+ *: *([a-z]{2,3})(?:[-_][a-z0-9]+)* *·", text, re.I | re.M)
+        aliases = {"fre": "fr", "fra": "fr", "eng": "en", "ger": "de", "deu": "de", "spa": "es", "por": "pt"}
+        languages = {aliases.get(tag.lower(), tag.lower()) for tag in tags} - {"und", "zxx", "mul"}
+        subtitles = set()
+        for line in re.findall(r"^Sous-titres +\d+ *: *(.*)$", text, re.I | re.M):
+            fields = [part.strip().casefold() for part in line.split("·")]
+            tag = re.split(r"[-_]", fields[0], maxsplit=1)[0]
+            language = aliases.get(tag, tag)
+            if language == "fr":
+                subtitles.add("Français")
+            elif language == "en":
+                subtitles.add("Anglais")
+            elif re.fullmatch(r"[a-z]{2,3}", language) and language not in {"und", "zxx", "mul"}:
+                subtitles.add("Autres langues")
+            if "forcés" in fields[1:]:
+                subtitles.add("Forcés")
+        return {"episode": episode, "audio": "MULTi" if len(languages) >= 2 else "", "subtitles": sorted(subtitles), **Backend._nfo_codecs(text)}
+
+    def _nfo_track_suggestions(self, source: str, audio: list[str], subtitles: list[str], codecs: dict[str, list[str]]) -> list[dict]:
+        from pathlib import PurePosixPath
+
+        if len(audio) != 1 and not subtitles and not any(codecs.values()):
+            return []
+        remote = outils.remote_path(source)
+        video = PurePosixPath(remote) if remote is not None else Path(source)
+        suggestions = []
+        for item_id, item in self.items.items():
+            paths = self._nfo_video_paths(item)
+            if remote is None:
+                matches = any(not outils.is_remote(path) and Path(path) == video for path in paths)
+            else:
+                matches = source in paths
+            if matches:
+                suggestions.append({"id": item_id, "episode": video.name, "audio": audio[0] if len(audio) == 1 else "", "subtitles": subtitles, **codecs})
+        return suggestions
 
     def _remote_create(self, options: dict, announce: str) -> None:
         source = outils.remote_path(str(options.get("source") or "")) or ""
@@ -1153,6 +1288,12 @@ class Backend(QObject):
             profile = {"type": method, "address": saved["address"], "username": saved["username"],
                        "password": self._client_password(),
                        "source_path": str(options.get("client_source") or "").strip()}
+        piece_size = options.get("piece_size_mib", "auto")
+        if method == "rutorrent":
+            if piece_size not in ("auto", "8", "16", "32"):
+                self.emit("alert", title="Taille des pièces", message="Choisissez Auto, 8, 16 ou 32 Mio.")
+                return
+            profile["piece_kib"] = None if piece_size == "auto" else int(piece_size) * 1024
         self.create_cancel.clear()
         self.creating = True
         self.tool_busy = "create"
@@ -1185,6 +1326,18 @@ class Backend(QObject):
                         raise ValueError("Le torrent renvoyé par qBittorrent ne correspond pas à la demande.")
                 target = self.seedbox.save_torrent(destination, name, data)
             elif method == "rutorrent":
+                total_size = size
+                requested_piece = profile.get("piece_kib")
+                if pack and requested_piece is None:
+                    with self.seedbox.lock:
+                        session = self.seedbox.require()
+                        _, files = session.creation_files(
+                            source, pack=True, include_annexes=True, cancel=self.create_cancel.is_set,
+                        )
+                    total_size = sum(file_size for _, file_size in files)
+                piece_kib = requested_piece if requested_piece is not None else outils.rutorrent.auto_piece_kib(total_size)
+                mode = "Auto" if requested_piece is None else "manuelle"
+                self.queue.put(("info", f"ruTorrent : taille des pièces {core.human_size(piece_kib * 1024)} ({mode})."))
                 debut = time.monotonic()
 
                 def avance() -> None:
@@ -1196,7 +1349,7 @@ class Backend(QObject):
                 avance()
                 data = outils.create_with_rutorrent(
                     {**profile, "address": profile["address"]}, outils.client_folder(outils.PREFIX + source, profile),
-                    announce, avance, expected_size=size, cancel=self.create_cancel.is_set)
+                    announce, avance, expected_size=size, piece_kib=piece_kib, cancel=self.create_cancel.is_set)
                 core.seed.check_cancel(self.create_cancel.is_set)
                 target = self.seedbox.save_torrent(destination, name, data)
             else:
@@ -1317,9 +1470,11 @@ class Backend(QObject):
         self.config.data_dir = None if remote_data else data_text or None
         self.scan_options = {**options, "tmdb_key": ""}
         self.prefs.update({
-            "folder": folder_text, "data_dir": data_text, "pack_kind": pack_kind or "", "csv": csv_text, "seed_mode": seed_config.seed_check,
+            "folder": folder_text, "data_dir": data_text, "csv": csv_text, "seed_mode": seed_config.seed_check,
             "tmdb_mode": self.config.tmdb_mode, "visibility": visibility, "recursive": recursive, "limit": limit,
         })
+        if not options.get("guided"):
+            self.prefs["pack_kind"] = pack_kind or ""
         self.save_prefs()
         self.items.clear()
         self.order.clear()
@@ -1355,6 +1510,56 @@ class Backend(QObject):
             self.scan_cancel.set()
             self.log("Arrêt de l'analyse demandé…", "warn")
 
+    @staticmethod
+    def _tvmaze_genres(tvdb_id: str) -> list[str]:
+        import urllib.request
+
+        try:
+            url = f"https://api.tvmaze.com/lookup/shows?thetvdb={int(tvdb_id)}"
+            with urllib.request.urlopen(url, timeout=5) as response:
+                show = json.loads(response.read(256 * 1024))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(show, dict) or str((show.get("externals") or {}).get("thetvdb")) != tvdb_id:
+            return []
+        return [genre for genre in show.get("genres", []) if isinstance(genre, str)]
+
+    def _guide_genres(self, item, cache: dict[str, list[str]]) -> None:
+        category = self.catalog.categories.get(item.category_id)
+        if category is None or item.meta is None or item.category_slug not in {"films", "series"}:
+            return
+        group = next((group for group in category.groups if core.attrs.norm(group.label) == "genre" or group.slug == "genre"), None)
+        if group is None or any(value in group.values for value in item.attribute_ids):
+            return
+
+        genres = item.tmdb_genres
+        source = "TMDB"
+        if not genres and item.category_slug == "series" and self.config.tmdb_mode == "site":
+            release = f"{item.meta.name} {item.path.stem}"
+            tag = re.search(r"\[tvdbid-(\d+)\]", release, re.I)
+            tvdb_id = str(item.extra.get("tvdb_id") or (tag[1] if tag else ""))
+            if tvdb_id.isascii() and tvdb_id.isdecimal():
+                if tvdb_id not in cache:
+                    cache[tvdb_id] = self._tvmaze_genres(tvdb_id)
+                genres = cache[tvdb_id]
+                source = "TVmaze"
+        aliases = {
+            "comedy": "comedie", "drama": "drame", "crime": "policier", "fantasy": "fantastique",
+            "horror": "epouvantehorreur", "horreur": "epouvantehorreur",
+            "sciencefiction": "sciencefiction", "history": "historique", "romantic": "romance",
+            "documentary": "documentaire", "reality": "realite",
+        }
+        wanted = {aliases.get(core.attrs.norm(genre), core.attrs.norm(genre)) for genre in genres}
+        matches = [(value, label) for value, (slug, label) in group.values.items()
+                   if wanted.intersection({core.attrs.norm(slug), core.attrs.norm(label)})]
+        if not group.multiple and len(matches) != 1:
+            return
+        for value, label in matches:
+            item.attribute_ids.append(value)
+            item.attribute_labels.append(f"{group.label} : {label} (auto, {source})")
+        if matches:
+            item.extra["attributes"] = item.attribute_ids
+
     def _scan_worker(self, folder: Path, recursive: bool, limit: int, forced: Optional[str], visibility: str,
                      overrides: dict, seeding: "core.seed.SeedSettings", tmdb_client,
                      remote_folder: Optional[str] = None, pack_kind: Optional[str] = None) -> None:
@@ -1375,6 +1580,7 @@ class Backend(QObject):
             self.queue.put(("info", f"{total} fichier(s) .torrent trouvé(s) ; analyse de {len(files)}."))
             self.queue.put(("info", f"Filtre : {core.VISIBILITY_LABELS[visibility]}. Seed : {core._seed_label(seeding)}."))
             filtered = 0
+            genre_cache: dict[str, list[str]] = {}
             for index, torrent_path in enumerate(files, start=1):
                 core.seed.check_cancel(cancel)
                 try:
@@ -1414,7 +1620,8 @@ class Backend(QObject):
                         item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
                         if item.client_data_dir:
                             if (item.category_slug in {"series", "films"} and item.meta.multi_file
-                                    and item.category_error and "Résolution" in item.category_error and not manual):
+                                    and item.category_error and not manual
+                                    and any(group in item.category_error for group in ("Résolution", "Langue audio"))):
                                 item.technical_features = outils.sample_pack_nfo(item.meta, item.client_data_dir, self.seedbox, cancel)
                                 if item.technical_features:
                                     override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
@@ -1422,6 +1629,10 @@ class Backend(QObject):
                             remote = outils.remote_path(item.client_data_dir)
                             current_seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
                                                       remote_verify=self.seedbox.verifier(remote, cancel) if remote else None)
+                    if self.scan_options.get("guided") or (item.category_error and "Langue audio" in item.category_error):
+                        item.existing_nfo_info = self._read_existing_nfo(item)
+                    if self.scan_options.get("guided") and self.config.tmdb_mode != "off":
+                        self._guide_genres(item, genre_cache)
                     core.apply_seed_check(item, current_seeding)
                     self.queue.put(("row", item))
                 if index % 10 == 0 or index == len(files):
@@ -1477,6 +1688,8 @@ class Backend(QObject):
             "manual": manual,
             "seed": item.seed_note or "",
             "client_data_dir": item.client_data_dir,
+            "nfo_source": next(iter(self._nfo_video_paths(item)), ""),
+            "existing_nfo": getattr(item, "existing_nfo_info", {}),
             "editable": meta is not None,
         }
 
@@ -1571,7 +1784,7 @@ class Backend(QObject):
             override["description"] = description
         rule_text = str(payload.get("rule") or "").strip()
         self._apply_manual(item_id, override, rule_text, tokens)
-        return ""
+        return self.items[item_id].category_error or ""
 
     @Slot(int)
     def resetEdit(self, item_id: int) -> None:  # noqa: N802
@@ -1615,6 +1828,8 @@ class Backend(QObject):
         new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog,
                                  origin_path=item.origin_path)
         core.apply_site_tmdb(new, self.config)
+        new.client_data_dir = item.client_data_dir
+        new.existing_nfo_info = getattr(item, "existing_nfo_info", {})
         if item.seed_note and not new.error:
             new.seed_note = item.seed_note
         self.items[item_id] = new
@@ -1691,8 +1906,9 @@ class Backend(QObject):
             else:
                 report_warning = result.get("error", "")
         return {
-            "id": item_id, "file": item.path.name, "title": default, "suggested": suggested,
-            "description": description, "has_nfo": item.nfo is not None,
+            "id": item_id, "file": item.path.name, "title": default, "original_title": item.title, "suggested": suggested,
+            "description": description, "description_note": item.extra.get("_description_note", ""),
+            "has_nfo": item.nfo is not None,
             "report_inserted": report_inserted, "report_warning": report_warning,
         }
 
@@ -1726,24 +1942,54 @@ class Backend(QObject):
                 videos = [(parts, size) for parts, size in meta.files if parts in candidates]
                 if not videos:
                     raise ValueError("Aucune vidéo exploitable dans ce torrent.")
-                parts, size = max(videos, key=lambda video: video[1])
-                segments = (meta.root_name, *parts) if meta.multi_file else (meta.root_name,)
-                remote = outils.remote_path(item.client_data_dir)
-                if remote is not None:
-                    with self.seedbox.lock:
-                        session = self.seedbox.require()
-                        path = session.checked_path(session.directory(remote), segments, expected_size=size)
-                    source = outils.PREFIX + path
-                else:
-                    root = Path(item.client_data_dir).resolve()
-                    path = root.joinpath(*segments).resolve()
-                    if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size != size:
-                        raise ValueError("La vidéo ne correspond pas au torrent.")
-                    source = str(path)
-                report = str(outils.media_report(base_dir(), source, self.seedbox)["description"]).strip()
+                by_container = {}
+                for parts, size in videos:
+                    extension = Path(parts[-1]).suffix.upper().lstrip(".")
+                    by_container.setdefault(extension, []).append((parts, size))
+                reports = []
+                for extension, entries in sorted(by_container.items()):
+                    ordered = sorted(entries)
+                    largest = max(ordered, key=lambda video: video[1])
+                    sample_indices = (0, len(ordered) - 1) if item.meta.multi_file else ()
+                    selected = list(dict.fromkeys([largest, *(ordered[i] for i in sample_indices)]))
+                    samples = []
+                    signatures = []
+                    for parts, size in selected:
+                        try:
+                            segments = (meta.root_name, *parts) if meta.multi_file else (meta.root_name,)
+                            remote = outils.remote_path(item.client_data_dir)
+                            if remote is not None:
+                                with self.seedbox.lock:
+                                    session = self.seedbox.require()
+                                    path = session.checked_path(session.directory(remote), segments, expected_size=size)
+                                source = outils.PREFIX + path
+                            else:
+                                root = Path(item.client_data_dir).resolve()
+                                path = root.joinpath(*segments).resolve()
+                                if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size != size:
+                                    raise ValueError("La vidéo ne correspond pas au torrent.")
+                                source = str(path)
+                            result = outils.media_report(base_dir(), source, self.seedbox)
+                            sample = str(result["description"]).strip()
+                            if not sample:
+                                raise ValueError("Rapport technique vide.")
+                            signatures.append((result.get("detected"), result.get("audioTracks")))
+                        except (OSError, ValueError, EOFError):
+                            if len(videos) == 1:
+                                raise
+                            sample = f"Fichier : {parts[-1]} — analyse indisponible."
+                        samples.append(sample)
+                    if len(videos) > 1:
+                        heading = f"### {extension} — {len(entries)} vidéo(s), {len(signatures)} analysée(s)"
+                        if any(signature != signatures[0] for signature in signatures[1:]):
+                            heading += "\nDes différences ont été détectées entre les fichiers analysés."
+                        reports.append(heading + "\n" + "\n\n".join(samples))
+                    else:
+                        reports.extend(samples)
+                report = "\n\n".join(reports)
                 if not report or len(report.encode("utf-8")) > core.MAX_NFO_BYTES:
                     raise ValueError("Rapport technique vide ou trop volumineux.")
-                data = {"report": report}
+                data = {"report": self._label_pack_containers(item, report)}
             except (OSError, ValueError, EOFError) as exc:
                 data = {"error": str(exc)}
             except Exception:
@@ -1753,6 +1999,29 @@ class Backend(QObject):
             self.queue.put(("content_result", (request_id, data)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _label_pack_containers(item: core.PreviewItem, report: str) -> str:
+        meta = item.meta
+        if meta is None or not meta.multi_file:
+            return report
+        videos = core.pack_videos(meta)
+        if len(videos) < 2:
+            return report
+        counts: dict[str, int] = {}
+        for parts in videos:
+            extension = Path(parts[-1]).suffix[1:].upper()
+            counts[extension] = counts.get(extension, 0) + 1
+        containers = [f"{extension} ({count})" for extension, count in sorted(counts.items())]
+        label = "Conteneurs du pack (d’après les extensions) : "
+        if any(line.startswith(label) for line in report.splitlines()):
+            return report
+        report = re.sub(r"(?m)^Conteneur([ \t]*:)", r"Conteneur du fichier analysé\1", report)
+        inventory = label + ", ".join(containers)
+        heading = "## Données techniques\n"
+        if report.startswith(heading):
+            return heading + inventory + "\n" + report[len(heading):]
+        return inventory + "\n" + report
 
     @staticmethod
     def _technical_report(item: core.PreviewItem, path: Path) -> dict[str, str]:
@@ -1772,7 +2041,7 @@ class Backend(QObject):
         if source:
             report = re.sub(r"(?m)^(Source[ \t]*:[ \t]*)à renseigner[ \t]*(?=\r?$)",
                             lambda match: match[1] + source, report)
-        return {"report": report, "intro": item.extra.get("_fallback_description", "")}
+        return {"report": Backend._label_pack_containers(item, report), "intro": item.extra.get("_fallback_description", "")}
 
     @Slot(str, result=str)
     def publishStart(self, drafts_json: str) -> str:  # noqa: N802
@@ -1816,10 +2085,19 @@ class Backend(QObject):
             generated = draft.get("generated_report", "")
             if not isinstance(generated, str) or len(generated.encode("utf-8", "replace")) > core.MAX_NFO_BYTES:
                 return "Rapport technique invalide."
-            validated[i] = (title.strip(), description, generated)
-        for i, (title, description, generated) in validated.items():
+            note = draft.get("description_note", item.extra.get("_description_note", ""))
+            if not isinstance(note, str):
+                return "Complément de description invalide."
+            note = note.strip()
+            base_description = description or item.extra.get("_fallback_description", "")
+            if note and len(core.append_description_note(base_description, note)) > core.DESCRIPTION_MAX_LENGTH:
+                return f"Description et complément trop longs pour {item.path.name}."
+            validated[i] = (title.strip(), description, generated, note)
+        for i, (title, description, generated, note) in validated.items():
             item = self.items[i]
             item.extra["_generated_nfo"] = generated
+            item.extra["_description_note"] = note
+            item.extra["_force_pending"] = drafts[str(i)].get("force_pending") is True
             if title != item.title or description != item.description:
                 item.title = title
                 item.description = description
@@ -1842,6 +2120,7 @@ class Backend(QObject):
     def _publish_worker(self, ids: list[int], state: dict, report_path: Path) -> None:
         counters: dict[str, int] = {}
         published: list = []
+        submitted_ids: list[int] = []
         report = core.Report(report_path)
         try:
             for index, item_id in enumerate(ids, start=1):
@@ -1859,6 +2138,8 @@ class Backend(QObject):
                     continue
                 result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
                 counters[result.counter] = counters.get(result.counter, 0) + 1
+                if result.counter in ("sent", "pending"):
+                    submitted_ids.append(item_id)
                 if result.counter in ("sent", "pending") and result.torrent_id not in (None, ""):
                     if self.config.seeders_check_after_upload:
                         published.append(result.torrent_id)
@@ -1884,7 +2165,7 @@ class Backend(QObject):
             self.queue.put(("info", f"Erreur pendant la publication : {exc.__class__.__name__} : {exc}"))
         finally:
             report.close()
-            self.queue.put(("publish_done", (counters, report_path, self.stop_requested.is_set())))
+            self.queue.put(("publish_done", (counters, report_path, self.stop_requested.is_set(), submitted_ids)))
 
     # -------------------------------------------------------------- export CSV
 
@@ -2183,10 +2464,11 @@ class Backend(QObject):
             tool, index, total, name = payload
             self.emit("tool_progress", tool=tool, index=index, total=total, name=name)
         elif kind == "tool_done":
-            tool, message, ok = payload
+            tool, message, ok, *details = payload
             self.tool_busy = ""
             self.log(message, "ok" if ok else "warn")
-            self.emit("tool_done", tool=tool, message=message, ok=ok)
+            suggestions = self._nfo_track_suggestions(*details) if details else []
+            self.emit("tool_done", tool=tool, message=message, ok=ok, suggestions=suggestions)
             self._refresh()
         elif kind == "remote_create_done":
             made, errors, output, parent, cancelled = payload
@@ -2250,14 +2532,14 @@ class Backend(QObject):
             self.log(f"Lot arrêté : {payload}", "error")
             self.emit("alert", title="Publication refusée par le site", message=str(payload))
         elif kind == "publish_done":
-            counters, report_path, stopped = payload
+            counters, report_path, stopped, submitted_ids = payload
             labels = {"sent": "en ligne", "pending": "en attente de validation", "probable": "probablement publiés",
                       "duplicate": "doublons", "failed": "échecs"}
             summary = ", ".join(f"{labels.get(k, k)} : {v}" for k, v in sorted(counters.items())) or "aucun envoi"
             self.publishing = False
             self.log(("Publication arrêtée" if stopped else "Publication terminée") + f" — {summary}.", "ok")
             self.log(f"Rapport : {report_path}")
-            self.emit("publish_done", summary=summary, stopped=stopped, report=str(report_path))
+            self.emit("publish_done", summary=summary, stopped=stopped, report=str(report_path), submitted_ids=submitted_ids)
             self._refresh()
         elif kind == "create_progress":
             index, count, name, done, total, *reste = payload
@@ -2612,6 +2894,8 @@ class DesktopWindow(QMainWindow):
             self.site.reload()
         elif command == "home":
             self.site_load(self.site_base + "/")
+        elif command == "pending":
+            self.site_load(self.site_base + "/upload#mes-envois")
         elif command == "login":
             self.site_load(self.site_base + "/connexion")
         elif command == "external":

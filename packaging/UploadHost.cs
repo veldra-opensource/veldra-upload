@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -95,11 +95,19 @@ internal static class UploadHost
             closeSite.Click += (sender, e) => { split.Panel2Collapsed = true; };
 
             bool opening = false;
-            Func<Task> toggleSite = async () => {
-                if (!split.Panel2Collapsed) { split.Panel2Collapsed = true; return; }
-                split.Panel2Collapsed = false;
-                split.SplitterDistance = split.ClientSize.Width / 2;
-                if (site.CoreWebView2 != null || opening) return;
+            string siteDestination = "https://veldra.cc/";
+            Func<bool, Task> showSite = async pending => {
+                if (pending) siteDestination = "https://veldra.cc/upload#mes-envois";
+                if (!pending && !split.Panel2Collapsed) { split.Panel2Collapsed = true; return; }
+                if (split.Panel2Collapsed) {
+                    split.Panel2Collapsed = false;
+                    split.SplitterDistance = split.ClientSize.Width / 2;
+                }
+                if (site.CoreWebView2 != null) {
+                    if (pending && !opening) site.CoreWebView2.Navigate(siteDestination);
+                    return;
+                }
+                if (opening) return;
                 opening = true;
                 try {
                     bool smoke = Environment.GetEnvironmentVariable("VELDRA_UPLOAD_WEBVIEW2_SMOKE") == "1";
@@ -134,7 +142,7 @@ internal static class UploadHost
                             e.Cancel = !Uri.TryCreate(e.Uri, UriKind.Absolute, out url)
                                 || url.Scheme != "https" || url.Host != "veldra.cc" || !url.IsDefaultPort;
                         };
-                        browser.Navigate("https://veldra.cc/");
+                        browser.Navigate(siteDestination);
                     }
                 } catch (Exception error) {
                     if (!form.IsDisposed) status.Text = "Le navigateur WebView2 n’a pas démarré.";
@@ -168,7 +176,8 @@ internal static class UploadHost
                     core.DownloadStarting += (sender, e) => e.Cancel = true;
                     core.WebMessageReceived += async (sender, e) => {
                         if (e.Source != Home) return;
-                        if (integrated && e.WebMessageAsJson == "\"toggle-site\"") { await toggleSite(); return; }
+                        if (integrated && e.WebMessageAsJson == "\"toggle-site\"") { await showSite(false); return; }
+                        if (integrated && e.WebMessageAsJson == "\"open-pending\"") { await showSite(true); return; }
                         Trace("Message interface reçu");
                         Console.WriteLine(e.WebMessageAsJson);
                     };
@@ -205,7 +214,7 @@ internal static class UploadHost
                         Trace("Navigation : " + e.IsSuccess + " " + e.WebErrorStatus);
                         if (e.IsSuccess) pump.Start();
                         if (e.IsSuccess && integrated && Environment.GetEnvironmentVariable("VELDRA_UPLOAD_WEBVIEW2_SMOKE") == "1")
-                            await toggleSite();
+                            await showSite(false);
                     };
                     core.Navigate(Home);
                 } catch (Exception error) {

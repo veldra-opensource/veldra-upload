@@ -16,7 +16,19 @@ from pathlib import Path
 import veldra_upload as core
 
 
-def create_pack(profile, source: str, announce: str, progress, *, expected_size: int | None = None, cancel=None) -> bytes:
+def auto_piece_kib(total_size: int) -> int:
+    from veldra_create import auto_piece_length
+
+    piece = auto_piece_length(total_size)
+    # Les gros packs peuvent dépasser la cible du créateur local à 16 Mio.
+    limit = 32 * 1024 * 1024
+    while piece < limit and total_size > piece * 16_384:
+        piece *= 2
+    return piece // 1024
+
+
+def create_pack(profile, source: str, announce: str, progress, *, expected_size: int | None = None,
+                piece_kib: int | None = None, cancel=None) -> bytes:
     core.seed.check_cancel(cancel)
     address = urllib.parse.urlsplit(profile.get("address", "").strip())
     tracker = urllib.parse.urlsplit(announce)
@@ -39,6 +51,9 @@ def create_pack(profile, source: str, announce: str, progress, *, expected_size:
         "Referer": base + "/",
     }
 
+    class TemporaryConnectionError(ValueError):
+        pass
+
     def request(plugin, **fields):
         query = urllib.parse.urlencode(fields).encode()
         req = urllib.request.Request(f"{base}/plugins/{plugin}/action.php", data=query, headers=headers)
@@ -46,15 +61,22 @@ def create_pack(profile, source: str, announce: str, progress, *, expected_size:
             with core._OPENER.open(req, timeout=30) as response:
                 body = response.read(core.MAX_TORRENT_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            raise ValueError(f"Le module {plugin} de ruTorrent a répondu HTTP {exc.code}.") from None
+            message = f"Le module {plugin} de ruTorrent a répondu HTTP {exc.code}."
+            if exc.code in (408, 429, 500, 502, 503, 504):
+                raise TemporaryConnectionError(message) from None
+            raise ValueError(message) from None
         except OSError:
-            raise ValueError("Connexion interrompue. Vérifiez la console ruTorrent avant de relancer.") from None
+            raise TemporaryConnectionError(
+                "Connexion interrompue. Vérifiez la console ruTorrent avant de relancer."
+            ) from None
         if len(body) > core.MAX_TORRENT_BYTES:
             raise ValueError("La réponse de ruTorrent dépasse 2 Mio.")
         return body
 
+    if piece_kib is None:
+        piece_kib = auto_piece_kib(expected_size) if expected_size is not None else 8192
     task = json.loads(request(
-        "create", cmd="create", path_edit=source, trackers=announce, piece_size=8192,
+        "create", cmd="create", path_edit=source, trackers=announce, piece_size=piece_kib,
         private=1, start_seeding=0, comment="", source="",
     ))
     task_id = str(task.get("no", "")) if isinstance(task, dict) else ""
@@ -72,13 +94,30 @@ def create_pack(profile, source: str, announce: str, progress, *, expected_size:
                 raise ValueError("Arrêt ruTorrent non confirmé : vérifiez la console de la seedbox.") from None
             raise core.seed.ScanCancelled("Création annulée")
 
-    deadline = time.monotonic() + 7200
+    def follow(plugin, command):
+        retry_until = time.monotonic() + 300
+        while True:
+            check_cancel()
+            try:
+                return request(plugin, cmd=command, no=task_id)
+            except TemporaryConnectionError:
+                if time.monotonic() >= retry_until:
+                    raise ValueError(
+                        f"Suivi ruTorrent interrompu (tâche {task_id}). Le calcul peut continuer sur la seedbox. "
+                        "Consultez cette tâche avant de relancer une création."
+                    ) from None
+                progress()
+                for _ in range(20):
+                    check_cancel()
+                    time.sleep(0.25)
+
+    deadline = time.monotonic() + 12 * 3600
     status = task.get("status")
     while status in (-1, "-1") and time.monotonic() < deadline:
         for _ in range(12):
             check_cancel()
             time.sleep(0.25)
-        task = json.loads(request("_task", cmd="check", no=task_id))
+        task = json.loads(follow("_task", "check"))
         status = task.get("status") if isinstance(task, dict) else None
         # Un calcul de plusieurs dizaines de minutes sans aucun signe donne
         # l'impression d'une application figée : on prévient à chaque sondage,
@@ -89,7 +128,7 @@ def create_pack(profile, source: str, announce: str, progress, *, expected_size:
         raise ValueError("Le calcul continue peut-être sur la seedbox. Ouvrez la console ruTorrent.")
     if status not in (0, "0"):
         raise ValueError("La création a échoué sur la seedbox. Consultez la console ruTorrent.")
-    data = request("create", cmd="getfile", no=task_id)
+    data = follow("create", "getfile")
     check_cancel()
     with tempfile.TemporaryDirectory(prefix="veldra-rutorrent-") as directory:
         path = Path(directory) / "result.torrent"
@@ -100,4 +139,6 @@ def create_pack(profile, source: str, announce: str, progress, *, expected_size:
     if (not meta.private or meta.multi_file != expected_pack or meta.root_name != expected_name
             or meta.announce_urls != [announce] or (not expected_pack and meta.size != expected_size)):
         raise ValueError("Le torrent reçu ne correspond pas au contenu et au tracker demandés.")
+    if meta.piece_length != piece_kib * 1024:
+        raise ValueError("ruTorrent n’a pas utilisé la taille de pièces demandée.")
     return data

@@ -83,19 +83,27 @@ export async function connectClient({ type, address, username, password }) {
         }
         if (!Array.isArray(state)) return { verification: 'unavailable' };
         await rpc('recheck', targetHash);
-        const deadline = Date.now() + 10 * 60_000;
+        const deadline = Date.now() + 55 * 60_000;
         do {
           await delay(2000);
           state = await torrentState(targetHash);
           if (!Array.isArray(state)) return { verification: 'unavailable' };
           // The httprpc list omits the hash from each row.
-          const [, checking, checked, running, , , completed, total] = state;
+          const [, checking, checked, , , , completed, total] = state;
           if (String(checking) !== '0' || String(checked) !== '1') continue;
           if (!(/^\d+$/.test(String(total)) && Number(total) > 0 && String(completed) === String(total))) {
             return { verification: 'incomplete' };
           }
-          if (String(running) !== '1') await rpc('start', targetHash);
-          return { verification: 'started' };
+          const isActive = row => String(row[3]) === '1' &&
+            (row[27] === undefined || String(row[27]) === '1');
+          if (isActive(state)) return { verification: 'started' };
+          await rpc('start', targetHash);
+          for (let attempt = 0; attempt < 5; attempt++) {
+            await delay(2000);
+            const current = await torrentState(targetHash);
+            if (Array.isArray(current) && isActive(current)) return { verification: 'started' };
+          }
+          return { verification: 'start_unconfirmed' };
         } while (Date.now() < deadline);
         return { verification: 'timeout' };
       } catch {

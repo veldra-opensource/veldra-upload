@@ -729,3 +729,8 @@ select.input option { background: var(--panel-solid); }
 /* Le menu Veldra est le même qu'au bureau ; en mode guidé il n'y a pas de
    barre des tâches, il descend donc de l'en-tête. */
 body.on-guide .menu { top: calc(var(--titlebar) + 46px); bottom: auto; left: auto; right: 14px; }
+
+.guide__main > * { flex-shrink: 0; }
+.guide__message, .guide__q div { overflow-wrap: anywhere; }
+.guide__message { white-space: pre-wrap; }
+.guide__q small { white-space: normal; }
