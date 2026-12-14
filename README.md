@@ -8,6 +8,9 @@ catégorie, attributs, description, NFO et captures.
   [Releases](../../releases), sans rien installer.
 - **Prudent par défaut** : sans identification, le client **simule** et
   n'envoie rien. Chaque publication demande une confirmation.
+- **Mode guidé** : pour débuter, une seule question à l'accueil (quel dossier
+  publier), puis l'application vous conduit pas à pas
+  ([démarrage rapide](#démarrage-rapide-première-publication)).
 - **Interface « bureau »** (2.0) : écran de démarrage, connexion avec le site
   intégré à droite (connexion automatique possible, sans copier de jeton),
   puis la publication à gauche et un explorateur de fichiers à droite.
@@ -26,8 +29,50 @@ catégorie, attributs, description, NFO et captures.
 
 ---
 
+## Démarrage rapide (première publication)
+
+Vous n'avez jamais publié ? Suivez ces étapes, sans jeton à copier et sans
+ligne de commande. Le même parcours, illustré et avec les erreurs courantes,
+est dans le [tutoriel du wiki Veldra](https://veldra.cc/wiki/veldra-upload)
+(réservé aux membres connectés).
+
+1. **Installer.** Dans les [Releases](../../releases), prenez la **dernière
+   version**. Windows : téléchargez le ZIP, **extrayez tout**, puis ouvrez
+   `veldra-upload.exe` depuis le dossier extrait. Linux : rendez
+   `veldra-upload-linux-x86_64` exécutable (`chmod +x`) et lancez-le. Si
+   Windows affiche « Windows a protégé votre ordinateur », cliquez sur
+   **Informations complémentaires → Exécuter quand même**.
+2. **Se connecter.** Le site s'affiche dans l'application : connectez-vous
+   avec votre compte Veldra, puis répondez oui à **« Se connecter
+   automatiquement ? »** et confirmez sur le site. Sans connexion,
+   l'application simule et n'envoie rien.
+3. **Choisir le dossier.** À l'accueil, indiquez le dossier à publier, sur
+   votre PC ou sur la seedbox. S'il ne contient qu'une vidéo, elle est
+   présélectionnée. S'il n'y a pas encore de `.torrent`, l'application propose
+   de le créer (torrent privé) puis lance l'analyse.
+4. **Laisser l'application analyser.** Elle lit les pistes, codecs et langues,
+   propose le titre aux normes du site et cherche la fiche TMDB. Vérifiez que
+   la fiche est la bonne ; les versions déjà présentes sur Veldra s'affichent,
+   et une version identique est signalée (rien n'est bloqué).
+5. **Corriger ce qui reste.** L'écran sépare ce que l'application a fait seule
+   de ce qu'elle n'a pas pu deviner : ne remplissez que cette seconde liste.
+6. **Publier.** Une confirmation indique le nombre de torrents, le site et le
+   compte. Les lignes en erreur ne sont jamais publiées.
+7. **Mettre en seed.** La publication reste en attente tant que le tracker ne
+   vous voit pas en seed. Utilisez le `.torrent` **rendu par le site**, en
+   pointant vers vos fichiers déjà présents : le client vérifie et passe en
+   seed sans rien retélécharger. Avec une seedbox connectée, l'envoi au
+   client peut se faire depuis le bilan.
+
+Les sections suivantes détaillent les réglages, le jeton et la ligne de
+commande : utiles pour les lots et les scripts, pas pour une première
+publication.
+
+---
+
 ## Sommaire
 
+0. [Démarrage rapide](#démarrage-rapide-première-publication)
 1. [Télécharger](#1-télécharger)
 2. [Préparer le site et le jeton](#2-préparer-le-site-et-le-jeton)
 3. [Configurer](#3-configurer)
@@ -74,6 +119,9 @@ Dans la suite, `veldra-upload` désigne l'exécutable téléchargé (ou
 ---
 
 ## 2. Préparer le site et le jeton
+
+> Facultatif pour l'interface : la connexion automatique crée le jeton à votre
+> place. Cette section sert aux scripts et à la ligne de commande.
 
 ### Côté site
 
