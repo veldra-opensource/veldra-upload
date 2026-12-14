@@ -682,6 +682,10 @@ async function publish() {
     const p = parse(await call("publishPrepare"));
     if (p.error && ui.screen === "guide") return guideError("Publication impossible", p.error);
     if (p.error) { alertModal("Publication impossible pour l'instant", p.error); return; }
+    if (!Number.isInteger(p.to_send)) {
+        alertModal("Aperçu indisponible", "L’application n’a pas pu préparer l’aperçu de publication. Consultez le journal.");
+        return;
+    }
     if (!p.to_send) {
         alertModal("Rien à publier", "Aucun fichier valide à publier" + (p.already ? ` (${p.already} déjà traité(s) d'après state.json).` : "."));
         return;
@@ -1341,7 +1345,7 @@ function toolEvent(e) {
         for (const suggestion of e.suggestions || []) nfoAudioSuggestions.set(suggestion.id, suggestion);
         const editor = $("#modal-host [data-edit-row]");
         if (editor) editor.dispatchEvent(new Event("nfo-audio"));
-        else if (ui.screen === "guide" && e.suggestions?.length === 1) editRow(e.suggestions[0].id);
+        else if (ui.screen === "guide" && e.suggestions?.length === 1 && !e.suggestions[0].applied) editRow(e.suggestions[0].id);
         toast(e.message, e.ok ? "ok" : "warn", e.ok ? [] : [["Voir le journal", () => toggleJournal(true)]], 8000);
         if (e.tool === "nfo" && ui.explorer.path) openDir(ui.explorer.path, false);
     }

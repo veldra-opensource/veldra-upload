@@ -555,7 +555,7 @@ class Backend(QObject):
         threading.Thread(target=self._connect_worker, args=(site, token), daemon=True).start()
 
     def _connect_worker(self, site: str, token: str) -> None:
-        config = core.Config(**{**self.config.__dict__})
+        config = replace(self.config)
         config.base_url = site
         config.token = token
         try:
@@ -1285,6 +1285,36 @@ class Backend(QObject):
                 suggestions.append({"id": item_id, "episode": video.name, "audio": audio[0] if len(audio) == 1 else "", "subtitles": subtitles, **codecs})
         return suggestions
 
+    def _apply_nfo_audio(self, suggestion: dict) -> bool:
+        item = self.items[suggestion["id"]]
+        # Une piste analysée ne représente pas tout un pack.
+        if not suggestion["audio"] or item.meta is None or item.meta.multi_file:
+            return False
+        category = self.catalog.categories.get(item.category_id)
+        if category is None:
+            return False
+        group = next((group for group in category.groups if group.slug == "langue-audio"), None)
+        if group is None or any(value in group.values for value in item.attribute_ids):
+            return False
+        if item.error and (item.error != item.category_error
+                           or not item.error.startswith("attribut obligatoire manquant :")):
+            return False
+        matches = [(value, label) for value, (_, label) in group.values.items()
+                   if core.attrs.norm(label) == core.attrs.norm(suggestion["audio"])]
+        if len(matches) != 1:
+            return False
+        value, label = matches[0]
+        item.attribute_ids.append(value)
+        item.attribute_labels.append(f"{group.label} : {label} (auto, NFO)")
+        item.existing_nfo_info = suggestion
+        missing = [g.label for g in category.groups if g.required
+                   and not any(value in g.values for value in item.attribute_ids)] if item.category_error else []
+        item.error = item.category_error = str(core.MissingAttributes(missing, [], [])) if missing else None
+        if not missing:
+            item.extra["attributes"] = item.attribute_ids
+        self.emit("row_updated", row=self._row(suggestion["id"]))
+        return True
+
     def _remote_create(self, options: dict, announce: str) -> None:
         source = outils.remote_path(str(options.get("source") or "")) or ""
         destination = outils.remote_path(str(options.get("output") or "")) or ""
@@ -1428,7 +1458,7 @@ class Backend(QObject):
         if data_text and not remote_data and not Path(data_text).is_dir():
             self.emit("alert", title="Dossier des données introuvable", message=data_text)
             return
-        seed_config = core.Config(**{**self.config.__dict__})
+        seed_config = replace(self.config)
         seed_config.data_dir = None if remote_data else data_text or None
         seed_config.seed_check = str(options.get("seed_mode") or "rapide")
         try:
@@ -1650,6 +1680,25 @@ class Backend(QObject):
                     if item.meta is not None:
                         item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
                         if item.client_data_dir:
+                            if (self.scan_options.get("guided") and item.category_slug in {"films", "series"}
+                                    and not item.meta.multi_file and item.nfo is None and not manual):
+                                category = self.catalog.categories.get(item.category_id)
+                                missing_codecs = any(
+                                    group.slug in {"codec-video", "codec-audio"}
+                                    and not any(value in group.values for value in item.attribute_ids)
+                                    for group in (category.groups if category else [])
+                                )
+                                video = next(iter(self._nfo_video_paths(item)), "")
+                                if missing_codecs and video:
+                                    core.seed.check_cancel(cancel)
+                                    try:
+                                        report = outils.media_report(base_dir(), video, self.seedbox)["description"]
+                                        if len(report.encode("utf-8")) <= core.MAX_NFO_BYTES:
+                                            item.technical_report = report
+                                            override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
+                                            core.validate_preview_category(item, self.config, override, forced, self.catalog, pack_kind=pack_kind)
+                                    except (OSError, ValueError, EOFError) as exc:
+                                        self.queue.put(("info", f"Analyse des codecs indisponible : {exc}"))
                             if (item.category_slug in {"series", "films"} and item.meta.multi_file
                                     and item.category_error and not manual
                                     and any(group in item.category_error for group in ("Résolution", "Langue audio"))):
@@ -1861,6 +1910,9 @@ class Backend(QObject):
         core.apply_site_tmdb(new, self.config)
         new.existing_versions = getattr(item, "existing_versions", None)
         new.client_data_dir = item.client_data_dir
+        new.technical_report = item.technical_report
+        if new.technical_report:
+            core.validate_preview_category(new, self.config, merged[relative.as_posix()], None, self.catalog)
         new.existing_nfo_info = getattr(item, "existing_nfo_info", {})
         if item.seed_note and not new.error:
             new.seed_note = item.seed_note
@@ -1929,13 +1981,13 @@ class Backend(QObject):
         description = item.description
         report_inserted = False
         report_warning = ""
-        if item.nfo is not None:
-            result = self._technical_report(item, item.nfo)
+        if item.nfo is not None or item.technical_report:
+            result = {"report": item.technical_report} if item.technical_report else self._technical_report(item, item.nfo)
             report = result.get("report", "")
             if report:
                 heading = "## Données techniques"
                 block = report if report.startswith(heading) else heading + "\n" + report
-                intro = description.strip() or result["intro"]
+                intro = description.strip() or item.extra.get("_fallback_description", "")
                 proposed = intro if block in intro else "\n\n".join(filter(None, (intro, block)))
                 if len(proposed.encode("utf-16-le")) // 2 <= core.DESCRIPTION_MAX_LENGTH:
                     description = proposed
@@ -2510,6 +2562,9 @@ class Backend(QObject):
             self.tool_busy = ""
             self.log(message, "ok" if ok else "warn")
             suggestions = self._nfo_track_suggestions(*details) if details else []
+            if tool == "nfo" and ok and self.prefs.get("ui_mode", "guide") == "guide":
+                for suggestion in suggestions:
+                    suggestion["applied"] = self._apply_nfo_audio(suggestion)
             self.emit("tool_done", tool=tool, message=message, ok=ok, suggestions=suggestions)
             self._refresh()
         elif kind == "remote_create_done":

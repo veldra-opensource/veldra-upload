@@ -306,15 +306,21 @@ def features_from_nfo(text: str) -> list[str]:
         features.insert(0, next(iter(resolutions)))
     languages: set[str] = set()
     ffmpeg_languages: set[str] = set()
+    french_variants: set[str] = set()
     aliases = {"fra": "fr", "fre": "fr", "eng": "en", "deu": "de", "ger": "de",
                "spa": "es", "por": "pt", "ita": "it", "jpn": "ja"}
     in_audio = False
     for line in text.splitlines():
         stripped = line.strip()
-        track = re.match(r"Audio\s+\d+\s*:\s*([a-z]{2,3})(?:[-_][a-z0-9]+)*\s*·", stripped, re.I)
+        track = re.match(r"Audio\s+\d+\s*:\s*([a-z]{2,3})((?:[-_][a-z0-9]+)*)\s*·", stripped, re.I)
         if track:
             tag = track[1].lower()
-            ffmpeg_languages.add(aliases.get(tag, tag))
+            language = aliases.get(tag, tag)
+            ffmpeg_languages.add(language)
+            if language == "fr":
+                label = re.match(r"\s*(VFF|VFQ|VFI|VOF)\b", stripped.rsplit("·", 1)[-1], re.I)
+                region = track[2].casefold().replace("_", "-")
+                french_variants.add(label[1].lower() if label else {"": "vff", "-fr": "vff", "-ca": "vfq"}.get(region, ""))
         if re.fullmatch(r"(?:Général|General|Vidéo|Video|Audio|Texte|Text|Menu|Image)(?: #\d+)?", stripped, re.I):
             in_audio = stripped.casefold().startswith("audio")
         elif in_audio:
@@ -324,6 +330,14 @@ def features_from_nfo(text: str) -> list[str]:
     if len(languages) > 1 or len(ffmpeg_languages - {"und", "zxx", "mul"}) > 1:
         features = [feature for feature in features if feature != "multi"]
         features.insert(0, "multi")
+    elif ffmpeg_languages == {"fr"}:
+        features = [feature for feature in features if feature not in {
+            "multi", "vo", "vostfr", "french", "truefrench", "vfq", "vfi",
+        }]
+        if len(french_variants) == 1:
+            variant = french_variants.pop()
+            if variant in {"vff", "vfq", "vfi"}:
+                features.insert(0, "truefrench" if variant == "vff" else variant)
     elif languages and not languages.intersection({"francais", "french", "fr", "fra", "fre", "und", "unknown", "inconnu"}):
         if any(section.casefold() in {"text", "texte"} and re.search(
             r"(?im)^(?:Langue|Language)[ \t]*:[ \t]*(?:Français|French|fr|fra|fre)[ \t]*\r?$", block,
@@ -344,7 +358,8 @@ def release_tags_from_nfo(text: str) -> tuple[str, str, str, bool, str]:
         if len(depths) == 1:
             depth = depths.pop() + "bits"
 
-    codecs = {"eac3": "DDP", "ac3": "AC3", "aac": "AAC", "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}
+    codecs = {"eac3": "DDP", "ac3": "AC3", "aac": "AAC", "dts": "DTS",
+              "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}
     audio = [line.split("·") for line in re.findall(r"^Audio\s+\d+\s*:\s*([^\r\n]+)", text, re.I | re.M)]
     sections = re.split(r"(?im)^\s*(Vidéo|Video|Audio|Texte|Text|Image|Menu)(?: #\d+)?[ \t]*\r?$", text)
     if not video:

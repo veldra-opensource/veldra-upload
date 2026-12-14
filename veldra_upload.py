@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.5.2"
+__version__ = "2.5.3"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -1597,8 +1597,8 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             if re.search(r"(?i)\b(?:480p|576p|720p|1080[pi]|1440p|2160p|bluray|web[._ -]?dl|web[._ -]?rip)\b", filename):
                 original = filename
     parsed = tmdb.parse_release_name(original)
-    title = unicodedata.normalize("NFKD", parsed.query).encode("ascii", "ignore").decode("ascii")
-    title = ".".join(re.findall(r"[A-Za-z0-9]+", title))
+    title = unicodedata.normalize("NFKD", parsed.query.replace("’", "'")).encode("ascii", "ignore").decode("ascii")
+    title = ".".join(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*,?|&", title))
     if not title:
         return ""
     attributes = {
@@ -1659,8 +1659,8 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     report_depth = report_codec = report_audio = french_variant = ""
     report_path = ""
     mixed_audio = False
-    if item.nfo is not None and not (item.meta and item.meta.multi_file):
-        report = attrs.read_nfo_text(item.nfo)
+    if not (item.meta and item.meta.multi_file):
+        report = item.technical_report or attrs.read_nfo_text(item.nfo)
         report_depth, report_codec, report_audio, mixed_audio, french_variant = attrs.release_tags_from_nfo(
             report,
         )
@@ -2180,6 +2180,7 @@ class PreviewItem:
     origin_path: Optional[Path] = None
     client_data_dir: str = ""
     technical_features: list[str] = field(default_factory=list)
+    technical_report: str = ""
     tmdb_genres: list[str] = field(default_factory=list)
 
 
@@ -2190,6 +2191,8 @@ def detect_attributes(config: Config, item: PreviewItem, catalog: Catalog) -> Op
         return None
 
     sources: list[tuple[str, list[str]]] = []
+    if item.technical_report:
+        sources.append(("NFO", attrs.features_from_nfo(item.technical_report)))
     if item.technical_features:
         sources.append(("NFO échantillonné", item.technical_features))
     if config.use_mediainfo and config.data_dir and attrs.mediainfo_available():

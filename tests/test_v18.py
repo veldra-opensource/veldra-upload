@@ -38,6 +38,14 @@ GROUPS = [
 
 
 class FeatureTests(unittest.TestCase):
+    def test_ffmpeg_french_track_overrides_vo_in_track_title(self):
+        language = group(1, "langue-audio", {11: "VO", 12: "VFF (France)", 13: "MULTi"})
+        report = "Audio 1 : fre · E-AC-3 · 5.1(side) · 512 kb/s · VO - 5.1"
+        features = attrs.features_from_nfo(report)
+        self.assertEqual(attrs.match_groups([language], [("NFO", features)]).by_group, {1: [12]})
+        features = attrs.features_from_nfo(report + "\nAudio 2 : eng · E-AC-3 · 5.1")
+        self.assertEqual(attrs.match_groups([language], [("NFO", features)]).by_group, {1: [13]})
+
     def test_release_folder_completes_only_compatible_film_attributes(self):
         catalog = core.Catalog(has_attribute_info=True)
         catalog.add(core.Category(1, "films", "Films", groups=[

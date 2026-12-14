@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -1322,7 +1323,7 @@ class UploadPreviewApp:
         threading.Thread(target=self._connect_worker, args=(site, token), daemon=True).start()
 
     def _connect_worker(self, site: str, token: str) -> None:
-        config = core.Config(**{**self.config.__dict__})
+        config = replace(self.config)
         config.base_url = site
         config.token = token
         try:
@@ -1970,7 +1971,7 @@ class UploadPreviewApp:
                 return
 
         data_text = self.data_var.get().strip()
-        seed_config = core.Config(**{**self.config.__dict__})
+        seed_config = replace(self.config)
         seed_config.data_dir = None if remote_data else data_text or None
         seed_config.seed_check = self.seed_labels.get(self.seed_var.get(), "rapide")
         try:
@@ -1998,7 +1999,7 @@ class UploadPreviewApp:
 
         self.scan_overrides = overrides
         self.scan_category = forced
-        self.scan_config = core.Config(**self.config.__dict__)
+        self.scan_config = replace(self.config)
         self.scan_config.timeout_seconds = min(10, self.scan_config.timeout_seconds)
         if not forced:
             directories = {core._slug(part) for part in (remote_folder or folder_text).replace("\\", "/").split("/")}

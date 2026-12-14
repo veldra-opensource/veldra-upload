@@ -306,16 +306,71 @@ class BackendTests(unittest.TestCase):
 
         backend.seedbox.stage_torrents.side_effect = stage_torrents
         with patch.object(backend, "save_prefs"), patch.object(self.desktop.outils, "resolve_client_folder", return_value=""):
-            backend._handle("remote_create_done", (
-                [name], [], output, parent, False, {"seed_mode": "off", "tmdb_mode": "off"},
-            ))
-            done = self.pump_until(backend, events, "scan_done")
+            for successes in (0, 1):
+                events.clear()
+                if successes:
+                    backend.config._upload_successes = successes
+                backend._handle("remote_create_done", (
+                    [name], [], output, parent, False, {"seed_mode": "off", "tmdb_mode": "off"},
+                ))
+                done = self.pump_until(backend, events, "scan_done")
+                self.assertEqual((done["total"], done["done"], done["invalid"]), (1, 1, 0))
         self.assertEqual((done["total"], done["done"], done["invalid"]), (1, 1, 0))
         self.assertTrue(next(e for e in events if e["type"] == "create_done")["auto_scan"])
         self.assertEqual(next(e for e in events if e["type"] == "scan_started")["data_dir"], parent)
-        backend.seedbox.stage_torrents.assert_called_once()
+        self.assertEqual(backend.seedbox.stage_torrents.call_count, 2)
         backend.seedbox.save_torrent.assert_not_called()
         backend._clear_stage()
+
+    def test_publish_prepare_with_generated_report_and_empty_description(self) -> None:
+        backend, _ = self.make_backend()
+        path = next(p for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
+        item = core.PreviewItem(
+            path, meta=core.read_torrent(path), category_id=1, title="Film.2023",
+            technical_report="Vidéo : H.264 / AVC · 1920 × 1080",
+            extra={"_fallback_description": "Description de secours"},
+        )
+        backend.items[1] = item
+        backend.order = [1]
+        backend.connected = True
+        backend.config.require_seed_verification = False
+        backend.state_path = self.torrents / "test-state-absent.json"
+        result = json.loads(backend.publishPrepare())
+        self.assertEqual(result["to_send"], 1)
+        draft = result["drafts"][0]
+        self.assertTrue(draft["report_inserted"])
+        self.assertIn("Description de secours", draft["description"])
+        self.assertIn(item.technical_report, draft["description"])
+
+    def test_guided_nfo_applies_missing_audio_without_manual_edit(self) -> None:
+        backend, events = self.make_backend()
+        group = core.AttributeGroup(
+            id=1, slug="langue-audio", name="Langue audio", required=True,
+            values={11: ("vff", "VFF (France)"), 12: ("multi", "MULTi")},
+        )
+        backend.catalog = core.Catalog(has_attribute_info=True)
+        backend.catalog.add(core.Category(1, "films", "Films", groups=[group]))
+        path = next(p for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
+        # Le traitement automatique est réservé aux torrents d’un seul fichier.
+        video = self.torrents / "Film.2023.mkv"
+        video.write_bytes(b"video")
+        try:
+            path = create.create_torrent(video, self.torrents, "", private=True).path
+            item = core.build_preview(backend.config, path, Path(path.name), {}, "films", backend.catalog)
+            item.client_data_dir = str(self.torrents)
+            backend.items[1] = item
+            backend.order = [1]
+            backend.prefs["ui_mode"] = "guide"
+            self.assertIn("Langue audio", item.error)
+            backend._handle("tool_done", ("nfo", "NFO enregistré", True, str(video), ["VFF (France)"], [], {}))
+            self.assertEqual(item.extra["attributes"], [11])
+            self.assertIsNone(item.error)
+            self.assertTrue(next(event for event in events if event["type"] == "tool_done")["suggestions"][0]["applied"])
+            self.assertFalse(backend.manual)
+        finally:
+            video.unlink()
+            if path.name.startswith("Film.2023."):
+                path.unlink()
 
     def test_scan_edit_and_publish_refused_offline(self) -> None:
         backend, events = self.make_backend()
