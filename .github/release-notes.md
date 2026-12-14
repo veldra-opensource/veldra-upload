@@ -1,3 +1,11 @@
+## Veldra Upload 2.5.3
+
+- Après une publication, le bouton « Publier un autre dossier » permet de lancer une nouvelle analyse dans la même session, sans redémarrer Veldra Upload.
+- L’aperçu de publication s’ouvre correctement quand un rapport technique est généré et que la description est vide.
+- En mode guidé, Veldra analyse la vidéo lorsque des codecs manquent et que le fichier est accessible. Après la création d’un NFO, une langue audio identifiée peut compléter automatiquement l’attribut manquant d’un torrent à fichier unique.
+- Les titres proposés conservent les apostrophes, les virgules et le signe `&`. Les rapports MediaInfo peuvent compléter le codec, la profondeur vidéo et les canaux audio. Le marqueur `CR` est pris en charge pour les sources WEB.
+- La langue renseignée dans une piste française prévaut sur une mention `VO` dans son libellé.
+
 ## Veldra Upload 2.5.2
 
 - En mode guidé, choisissez une vidéo, un torrent ou un dossier sur la seedbox. Si le torrent de la vidéo existe déjà, Veldra le reprend. Après une création sur la seedbox, l’analyse démarre automatiquement.

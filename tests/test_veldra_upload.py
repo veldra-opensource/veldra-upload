@@ -478,6 +478,15 @@ class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
 
 
 class SuggestedTitleTests(unittest.TestCase):
+    def test_title_keeps_apostrophes_commas_and_ampersands(self):
+        item = core.PreviewItem(Path("film.torrent"), category_slug="films",
+                                title="Harry Potter à l’école des sorciers (2001)")
+        self.assertEqual(core.suggest_veldra_title(item), "Harry.Potter.a.l'ecole.des.sorciers.2001")
+        item.title = "Le Bon, la Brute et le Truand (1966)"
+        self.assertEqual(core.suggest_veldra_title(item), "Le.Bon,.la.Brute.et.le.Truand.1966")
+        item.title = "Astérix & Obélix _ Mission Cléopâtre (2002) - 1080p bluray [Cine-6550f188].mkv"
+        self.assertIn("Asterix.&.Obelix.Mission.Cleopatre.2002.", core.suggest_veldra_title(item))
+
     def test_title_uses_verified_ffmpeg_depth_and_common_audio_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             nfo = Path(tmp) / "Film.nfo"
