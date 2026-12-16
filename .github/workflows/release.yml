@@ -51,6 +51,8 @@ jobs:
         run: npm ci --prefix preparation
       - name: Tests unitaires
         run: python -m unittest discover -s tests -v
+      - name: Tests du mode guidé et des clients BitTorrent
+        run: node --test tests/test_guide.mjs tests/test_clients.mjs tests/test_rename_names.mjs
 
       - name: Vérifier que la version correspond au tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -124,6 +126,18 @@ jobs:
           $process = Start-Process -FilePath "$folder/veldra-upload.exe" -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { exit $process.ExitCode }
           Compress-Archive -Path $folder -DestinationPath 'dist/veldra-upload-windows-x86_64-demarrage-rapide.zip'
+
+      - name: Vérifier WebView2 dans le paquet Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          QTWEBENGINE_DISABLE_SANDBOX: "1"
+        run: |
+          if (!(Test-Path 'dist/Veldra-Upload-Demarrage-Rapide/_internal/webview2/UploadHost.exe')) {
+            throw 'Hôte WebView2 absent du paquet Windows.'
+          }
+          $process = Start-Process -FilePath 'dist/Veldra-Upload-Demarrage-Rapide/veldra-upload.exe' -ArgumentList '--verifier-bureau' -WindowStyle Hidden -Wait -PassThru
+          exit $process.ExitCode
 
       # L'interface bureau doit pouvoir s'importer depuis l'exécutable (Qt
       # WebEngine et ses bibliothèques sont bien embarqués).

@@ -9,6 +9,11 @@ for await (const chunk of process.stdin) {
 }
 try {
   const data = JSON.parse(input);
+  if (data.probe === true) {
+    await connectClient(data.profile);
+    process.stdout.write(JSON.stringify({ connected: true }));
+    process.exit(0);
+  }
   const bytes = Buffer.from(data.torrent, 'base64');
   if (!/^[a-f0-9]{40}$/i.test(data.hash) || bytes.length > 2 * 1024 * 1024 || !bytes.length ||
       createHash('sha256').update(bytes).digest('hex') !== data.digest ||
@@ -16,7 +21,7 @@ try {
     throw Error('Dossier ou torrent invalide.');
   }
   const add = await connectClient(data.profile);
-  const result = await add(bytes, data.folder, data.hash);
+  const result = await add(bytes, data.folder, data.hash, data.start === true);
   process.stdout.write(JSON.stringify(result));
 } catch (error) {
   const known = /^(?:Dossier ou torrent invalide\.|Saisissez l’adresse complète du client\.|Utilisez HTTPS, ou HTTP pour un client sur ce PC, sans identifiants dans l’adresse\.|Client inaccessible\. Vérifiez son adresse et sa connexion\.|Le client a refusé la connexion\.|Nom d’utilisateur ruTorrent invalide\.|L’adresse ruTorrent ne renvoie pas son interface \(HTTP [1-5]\d\d\)\.|Le serveur répond, mais la page reçue ne correspond pas à l’interface ruTorrent\.|ruTorrent ne peut pas utiliser ce dossier\.)$/;

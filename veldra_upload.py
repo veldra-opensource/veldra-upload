@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.5.3"
+__version__ = "2.5.4"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -918,6 +918,27 @@ def api_get_json(config: Config, path: str) -> Any:
 
 
 VERSION_GROUPS = ("resolution", "source", "codec-video", "dynamique", "langue-audio")
+REQUEST_CLOSED = "La demande choisie n'est plus ouverte"
+REQUEST_FULFILMENT = "La demande sera remplie et la prime versée quand votre torrent sera mis en ligne par le staff."
+
+
+def open_content_requests(config: Config) -> list[dict]:
+    if not config.token:
+        return []
+    try:
+        data = api_get_json(config, "/api/v1/demandes")
+    except (SystemExit, OSError):
+        return []
+    entries = data.get("requests") if isinstance(data, dict) else None
+    fields = ("id", "title", "year", "resolution", "bounty", "votes", "tmdb_id", "tmdb_type")
+    requests = [
+        {key: entry.get(key) for key in fields} for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict) and type(entry.get("id")) is int and entry["id"] > 0
+        and isinstance(entry.get("title"), str)
+    ]
+    return sorted(requests, key=lambda entry: tuple(
+        entry[key] if type(entry[key]) is int else 0 for key in ("bounty", "votes")
+    ), reverse=True)
 
 
 def existing_versions(config: Config, tmdb_id: Any, tmdb_type: str) -> Optional[list[dict]]:
@@ -1025,6 +1046,9 @@ def upload_torrent(
         value = extra.get(key)
         if value not in (None, ""):
             fields.append((key, str(value)))
+    request_id = extra.get("request_id")
+    if type(request_id) is int and request_id > 0:
+        fields.append(("request_id", str(request_id)))
     if extra.get("tmdb_lookup"):
         # Le site cherche la fiche TMDB avec sa clé et complète ce qui manque.
         fields.append(("tmdb_lookup", "1"))
@@ -1596,7 +1620,20 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             filename = Path(videos[0][-1]).stem
             if re.search(r"(?i)\b(?:480p|576p|720p|1080[pi]|1440p|2160p|bluray|web[._ -]?dl|web[._ -]?rip)\b", filename):
                 original = filename
-    parsed = tmdb.parse_release_name(original)
+    collector_pattern = r"\b(?:(?P<extended>extended)[._ -]+)?(?:(?P<french>[ée]dition[._ -]+collector)|collector(?:['’]?s)?[._ -]+edition)\b"
+    parsed = tmdb.parse_release_name(re.sub(collector_pattern, " ", original, flags=re.I))
+    pack_names = [Path(parts[-1]).stem for parts in pack_videos(item.meta)] if item.meta and item.meta.multi_file else []
+    episode_season = None
+    if item.category_slug == "series" and pack_names and (
+        attrs.norm(parsed.query) in {"messeries", "series", "tvshows"}
+        or re.fullmatch(r"s\d{1,3}", original, re.I)
+    ):
+        episodes = [tmdb.parse_release_name(name) for name in pack_names]
+        identities = {(episode.query.casefold(), episode.season) for episode in episodes}
+        if len(identities) != 1 or not all(episode.query and episode.season and episode.episode for episode in episodes):
+            return ""
+        parsed = episodes[0]
+        episode_season = parsed.season
     title = unicodedata.normalize("NFKD", parsed.query.replace("’", "'")).encode("ascii", "ignore").decode("ascii")
     title = ".".join(re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*,?|&", title))
     if not title:
@@ -1616,12 +1653,12 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             marker = f"S{next(iter(seasons)):02d}"
         elif span := season_range(original):
             marker = f"S{span[0]:02d}-S{span[1]:02d}"
+        elif episode_season:
+            marker = f"S{episode_season:02d}"
         elif parsed.season:
             marker = f"S{parsed.season:02d}"
             if parsed.episode:
                 marker += f"E{parsed.episode:02d}"
-
-    pack_names = [Path(parts[-1]).stem for parts in pack_videos(item.meta)] if item.meta and item.meta.multi_file else []
 
     def consensus(values: list[str]) -> str:
         known = [value for value in values if value]
@@ -1635,7 +1672,11 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             return found[0]
         return consensus([match[0] if (match := re.search(pattern, name, re.I)) else "" for name in pack_names])
 
-    language = token(r"\b(?:MULTi|VF2|FRENCH)[._ -](?:MULTi|VF2|TRUEFRENCH|VFF|VFI|VOF|VFQ)\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
+    language = token(r"\b(?:MULTi|VF2|FRENCH)(?:[._ -](?:MULTi|VF2|TRUEFRENCH|VFF|VFI|VOF|VFQ))+\b|\b(?:MULTi|VF2|TRUEFRENCH|FRENCH|VOSTFR|VFF|VFI|VOF|VFQ|VO)\b")
+    if language.casefold() == "multi":
+        variants = token(r"(?<=MULTi)\s*\((?:VFF|VFI|VOF|VFQ|VO)(?:\s*[-/,]\s*(?:VFF|VFI|VOF|VFQ|VO))*\)")
+        if variants:
+            language = "MULTi." + ".".join(re.findall(r"VFF|VFI|VOF|VFQ|VO", variants.upper()))
     audio_labels = [label.split(" : ", 1)[1] for label in item.attribute_labels if label.startswith("Langue audio : ")]
     detected_multi = getattr(item, "existing_nfo_info", {}).get("audio", "").casefold() == "multi"
     explicit_audio = any(re.search(r"\((?:manuel|csv|règle)(?:[,)]|$)", label, re.I) for label in audio_labels)
@@ -1648,16 +1689,18 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     language = re.sub(r"\bTRUEFRENCH\b", "VFF", language, flags=re.I)
     resolution = token(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b").lower()
     resolution = resolution or attributes.get("Résolution", "").split(" / ")[-1]
-    declared_source = token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|Blu[._ -]?Ray(?:[._ -]REMUX)?|BDRip|HDTV|DVDRip|WEB)\b")
+    declared_source = token(r"\b(?:WEB[._ -]?DL|WEB[._ -]?RIP|(?:UHD[._ -]+)?Blu[._ -]?Ray(?:[._ -]REMUX)?|BDRip|HDTV|DVDRip|WEB)\b")
     source = declared_source or attributes.get("Source", "")
     if re.sub(r"[._ -]", "", source.lower()) in {"", "bluray", "uhdbluray"} and token(REMUX_SOURCE_PATTERN):
-        source = "BluRay Remux"
+        source = "UHD BluRay Remux" if attrs.norm(source) == "uhdbluray" else "BluRay Remux"
     source_key = re.sub(r"[._ -]", "", source.lower())
     source = {"webdl": "WEB-DL", "webrip": "WEBRip", "web": "WEB", "bluray": "BluRay",
+              "uhdbluray": "UHD.BluRay", "uhdblurayremux": "UHD.BluRay.REMUX",
               "blurayremux": "BluRay.REMUX", "bdrip": "BDRip",
               "hdtv": "HDTV", "dvdrip": "DVDRip"}.get(source_key, "")
     report_depth = report_codec = report_audio = french_variant = ""
     report_path = ""
+    report = ""
     mixed_audio = False
     if not (item.meta and item.meta.multi_file):
         report = item.technical_report or attrs.read_nfo_text(item.nfo)
@@ -1667,8 +1710,12 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         reported_path = re.search(r"(?im)^(?:Nom complet|Complete name)[ \t]*:[ \t]*([^\r\n]+)", report)
         if reported_path:
             report_path = reported_path[1].strip()
-    if language.casefold() == "multi" and french_variant:
+    if french_variant and re.fullmatch(r"MULTi(?:\.(?:VFF|VFQ|VFI|VOF))*", language):
         language = f"MULTi.{french_variant}"
+    if source.startswith("UHD.") and report:
+        report_resolutions = set(attrs.features_from_nfo(report)) & {"480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p"}
+        if report_resolutions and "2160p" not in report_resolutions:
+            source = source.removeprefix("UHD.")
     codec = token(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC)\b")
     video_codecs = {
         "x265hevc": "x265", "x264h264": "x264", "hevc": "x265", "avc": "x264",
@@ -1682,8 +1729,11 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     if depth.endswith("bit"):
         depth += "s"
     quality = re.search(r"\b(?:480p|576p|720p|1080[pi]|1440p|2160p)\b", original, re.I)
+    if quality is None:
+        quality = re.search(r"\b(?:Blu[._ -]?Ray|WEB[._ -]?(?:DL|Rip)|BDRip|HDTV|DVDRip|x26[45]|h26[45]|HEVC|AV1)\b", original, re.I)
     technical = original[quality.end():] if quality else ""
-    team = re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", technical)
+    team_pattern = r"-([A-Za-z0-9][A-Za-z0-9_]*(?:\.[A-Za-z0-9][A-Za-z0-9_]*)*)$"
+    team = re.search(team_pattern, technical)
     def is_technical_suffix(value: str) -> bool:
         return bool(re.fullmatch(
             r"(?:dl|rip|hd|remux|480p|576p|720p|1080[pi]|1440p|2160p|"
@@ -1691,12 +1741,13 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             value, re.I,
         ))
 
-    if team and is_technical_suffix(team[1]):
+    if team and any(is_technical_suffix(part) for part in team[1].split(".")):
         team = None
     if team:
         technical = technical[:team.start()]
-    declared = r"\b(?:HDR10\+?|HDR|DV|SDR|DTS[._ -]HD[._ -]MA|DTS|TRUEHD|THD|ATMOS|E[._ -]?AC3|AC3|DDP|AAC|FLAC)(?:[._ -]?[1257]\.[01])?(?![\w+])"
-    technical_tags = list(dict.fromkeys(match[0].upper() for match in re.finditer(declared, technical, re.I)))
+    declared = r"\b(?:HDR10(?:PLUS|\+)?|HDR|DV|SDR|DTS[._ -]HD[._ -]MA|DTS|TRUEHD|THD|ATMOS|E[._ -]?AC3|AC3|DDP|HE[._ -]?AAC|AAC|FLAC)(?:[._ -]?[1257]\.[01])?(?![\w+])"
+    technical_tags = list(dict.fromkeys(re.sub(r"[._ -](?=[1257]\.[01]$)", "", match[0].upper())
+                                       for match in re.finditer(declared, technical, re.I)))
     if not technical_tags and pack_names:
         def tags_in_name(name):
             marker = re.search(r"\b(?:E?(?:480p|576p|720p|1080[pi]|1440p|2160p)|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I)
@@ -1725,13 +1776,19 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             technical_tags.append(report_audio)
         elif len(known_audio) == 1:
             technical_tags.append(next(iter(known_audio)))
+    if re.search(r"(?im)^Vidéo[ \t]*:[^\r\n]*·[ \t]*SDR[ \t]*(?:·|$)", report):
+        technical_tags = [tag for tag in technical_tags if not tag.startswith("HDR") and tag != "DV"]
     if not team and pack_names:
         common_team = consensus([match[1] if (re.search(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I) and (match := re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", name))) else "" for name in pack_names])
         if is_technical_suffix(common_team):
             common_team = ""
     else:
         common_team = ""
-    edition = [tag for tag in ("IMAX", "CUSTOM", "REPACK", "PROPER") if token(r"\b" + tag + r"\b")]
+    edition = [tag for tag in ("IMAX", "CUSTOM", "HYBRID", "REPACK", "PROPER") if token(r"\b" + tag + r"\b")]
+    if collector := re.fullmatch(collector_pattern, token(collector_pattern), re.I):
+        if collector["extended"]:
+            edition.append("Extended")
+        edition.append("Edition.Collector" if collector["french"] else "Collectors.Edition")
     platform = ""
     if source.startswith("WEB"):
         platform = token(r"\b(?:AMZN|DSNP|NF|ATVP|HMAX|CR)\b").upper()
@@ -1742,8 +1799,10 @@ def suggest_veldra_title(item: PreviewItem) -> str:
         ):
             platform = "CR"
     remastered = "REMASTERED" if token(r"\bREMASTERED\b") else ""
-    parts = [title, marker, *edition, language, resolution, platform, source, remastered, depth, *technical_tags, codec]
+    hdlight = "HDLight" if token(r"\bHDLight\b") else ""
+    parts = [title, marker, *edition, language, resolution, platform, source, remastered, hdlight, depth, *technical_tags, codec]
     proposed = ".".join(part for part in parts if part)
+    proposed = re.sub(r"(?<=\.)AC3([1257]\.[01])(?=\.|$)", r"AC3.\1", proposed, flags=re.I)
     release_group = team[1] if team else common_team
     return proposed + (f"-{release_group}" if release_group else "")
 
@@ -3360,6 +3419,10 @@ def send_item(
         return result
 
     message = explain_error(status, response) if status >= 400 else ""
+    if status in (400, 409, 422) and item.extra.get("request_id") and REQUEST_CLOSED in (
+        message + json.dumps(response, ensure_ascii=False)
+    ).replace("’", "'"):
+        return SendResult("failed", "request_closed", REQUEST_CLOSED, REQUEST_CLOSED, http_status=status, response=response)
 
     if status == 201:
         torrent_id = response.get("id", "")
@@ -3374,6 +3437,9 @@ def send_item(
         tmdb_summary = _tmdb_summary(tmdb_info)
         suffix += tmdb_summary
         report_message = ", ".join(map(str, warnings))
+        if item.extra.get("request_id"):
+            suffix += " — " + REQUEST_FULFILMENT
+            report_message = " ".join(filter(None, (report_message, REQUEST_FULFILMENT)))
         if "tmdb_non_applique" in warnings and tmdb_summary:
             report_message += tmdb_summary
         return SendResult(counter, state_status, f"✓ {label}{suffix}", report_message,

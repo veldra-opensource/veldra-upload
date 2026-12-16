@@ -1,3 +1,36 @@
+## Veldra Upload 2.5.4
+
+### Mode guidé et dossiers NAS
+
+- Ouvrez un fichier ou un dossier, créez les torrents et relisez la sélection dans le même parcours. Les champs obligatoires à compléter sont nommés explicitement. Le rapport technique NFO reste facultatif.
+- Les torrents illisibles, vides ou déjà traités sont regroupés dans un bilan repliable avec leur motif. Les lots mixtes sont classés par type de contenu. Vous pouvez écarter un groupe et réutiliser une langue ou une fiche pour les épisodes d’une même saison.
+- **Ouvrir un dossier NAS** est disponible dès l’accueil. Choisissez un partage réseau Windows, saisissez son chemin ou connectez-vous en SFTP. Le formulaire NAS s’ouvre avec ses propres champs à renseigner et propose de réutiliser la connexion SFTP active.
+- L’accueil affiche les droits de publication et l’état du dossier et du client BitTorrent. Le README détaille le premier dépôt et les chemins à renseigner pour qBittorrent, ruTorrent ou Transmission sur un serveur distant.
+
+### Analyse vidéo et titres
+
+- Quand le média est accessible et que des données manquent, l’analyse vidéo tente de compléter les attributs à partir du fichier ou du rapport technique. Cela couvre notamment la résolution, les codecs, les langues audio, les sous-titres et la plage dynamique. Un rapport créé dans le parcours peut compléter les champs détectés sans rouvrir l’édition.
+- L’analyse audio tient compte des formats réellement détectés. Un rapport contenant plusieurs codecs audio ne produit plus un codec unique dans le titre. Une langue obligatoire encore indéterminée reste à confirmer.
+- Avant l’envoi, le mode guidé montre le titre actuel et le titre proposé. Vous pouvez choisir la proposition, conserver le titre actuel ou modifier le titre.
+- Le titre proposé conserve les mentions présentes dans la source, dont les éditions Collector ou Extended, REMUX, les marqueurs de diffusion et le groupe de release. La ponctuation des canaux est conservée, par exemple `AC3.5.1`. Une saison peut être reprise des noms d’épisodes cohérents quand le dossier porte un nom générique.
+
+### Fiches TMDB et demandes de contenu
+
+- **Choisir la fiche TMDB** recherche les films et séries par titre via le site Veldra et permet de choisir un résultat avec la connexion Veldra existante, sans clé TMDB personnelle.
+- La recherche des versions existantes signale les correspondances sans bloquer l’envoi. Le bilan indique si le site a confirmé le rattachement TMDB.
+- Le menu facultatif **Répondre à une demande** affiche les demandes ouvertes, leur qualité et leur prime. La présélection utilise l’identifiant et le type de la fiche TMDB. Le choix reste modifiable.
+- La demande sélectionnée est transmise avec le formulaire de dépôt. Si elle a fermé entre-temps, vous pouvez choisir une autre demande ou réessayer sans demande en conservant votre saisie. Le bilan rappelle que la demande et la prime sont traitées à la mise en ligne.
+
+### Clients BitTorrent et dépôt
+
+- Le mode guidé propose de préparer le partage dans le client avant la publication. Le bilan offre aussi un accès à l’envoi pour les torrents déjà traités. Les lots sur serveur distant utilisent le dossier de données de chaque torrent.
+- La vérification des données avant démarrage du partage est prise en charge par qBittorrent, ruTorrent et Transmission selon les possibilités du client. Le bilan distingue le partage démarré, la vérification en cours et les cas à contrôler dans le client.
+- Le dépôt guidé reste en attente côté Veldra. Pour les comptes autorisés à publier directement, la mise en ligne automatique dépend de la confirmation du seed par le site.
+
+### Paquet Windows
+
+- Le contrôle du paquet Windows vérifie la présence de l’hôte WebView2 et le démarrage du bureau. Les tests du mode guidé, des clients BitTorrent et du renommage sont exécutés dans le processus de publication.
+
 ## Veldra Upload 2.5.3
 
 - Après une publication, le bouton « Publier un autre dossier » permet de lancer une nouvelle analyse dans la même session, sans redémarrer Veldra Upload.

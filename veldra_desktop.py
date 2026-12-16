@@ -228,6 +228,8 @@ class Backend(QObject):
         self.tool_busy = ""
         self.scan_remote: Optional[str] = None
         self.client_password_fallback = ""
+        self.client_probe_id = 0
+        self.guided_publication = False
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._pump)
@@ -1039,11 +1041,14 @@ class Backend(QObject):
         announces = None
         if o.get("after_publish") is True:
             announces = list(self.account.announce_urls) if self.account else []
-        threading.Thread(target=self._client_worker, args=(items, profile, folder, name, announces), daemon=True).start()
+        threading.Thread(target=self._client_worker, args=(items, profile, folder, name, announces, announces is not None),
+                         daemon=True).start()
 
-    def _client_worker(self, items: list, profile: dict, folder: str, name: str, announces=None) -> None:
+    def _client_worker(self, items: list, profile: dict, folder: str, name: str, announces=None,
+                       start: bool = False) -> None:
         done = 0
         reason = ""
+        attention = 0
         for index, (item_id, item) in enumerate(items, start=1):
             self.queue.put(("tool_progress", ("client", index, len(items), item.path.name)))
             try:
@@ -1053,8 +1058,13 @@ class Backend(QObject):
                     if not detected:
                         raise ValueError("dossier automatique introuvable : vérifiez les données ou choisissez un dossier manuel")
                     destination = outils.client_folder(detected, profile)
-                status = (outils.send_to_client(base_dir(), item, profile, destination, announces)
-                          if announces is not None else outils.send_to_client(base_dir(), item, profile, destination))
+                if start:
+                    status = outils.send_to_client(base_dir(), item, profile, destination, announces, start=True)
+                    attention += not status.endswith("vérifié et démarré")
+                elif announces is not None:
+                    status = outils.send_to_client(base_dir(), item, profile, destination, announces)
+                else:
+                    status = outils.send_to_client(base_dir(), item, profile, destination)
                 done += 1
                 self.queue.put(("log", (f"  {item.path.name} : {status}", "ok")))
             except (ValueError, OSError) as exc:
@@ -1064,7 +1074,30 @@ class Backend(QObject):
         summary = f"{name} : {done}/{len(items)} torrent(s) ajouté(s)."
         if reason:
             summary += f" {reason}"
-        self.queue.put(("tool_done", ("client", summary, done == len(items))))
+        if attention:
+            summary += f" Vérifiez le partage de {attention} torrent(s) dans le client."
+        self.queue.put(("tool_done", ("client", summary, done == len(items) and not attention)))
+
+    @Slot()
+    def probeClient(self) -> None:  # noqa: N802
+        self.client_probe_id += 1
+        request = self.client_probe_id
+        saved = self._client_state()
+        if not saved["configured"]:
+            self.emit("client_health", state="absent")
+            return
+        profile = outils.check_client_profile({**saved, "password": self._client_password()})
+        self.emit("client_health", state="checking")
+
+        def worker() -> None:
+            try:
+                status = outils.run_node(base_dir(), "send-client.mjs", {"profile": profile, "probe": True}, timeout=30)
+                ok = status.get("connected") is True
+            except (OSError, ValueError):
+                ok = False
+            self.queue.put(("client_health", (request, ok)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     @Slot(str)
     def clientSave(self, options_json: str) -> None:  # noqa: N802
@@ -1165,7 +1198,7 @@ class Backend(QObject):
             message, ok = f"NFO enregistré : {target}", True
         except (ValueError, OSError, EOFError) as exc:
             message, ok = f"NFO non enregistré : {exc}", False
-        self.queue.put(("tool_done", ("nfo", message, ok, source, audio, subtitles, codecs)))
+        self.queue.put(("tool_done", ("nfo", message, ok, source, audio, subtitles, codecs, report["description"])))
 
     @staticmethod
     def _nfo_video_paths(item) -> list[str]:
@@ -1270,8 +1303,6 @@ class Backend(QObject):
     def _nfo_track_suggestions(self, source: str, audio: list[str], subtitles: list[str], codecs: dict[str, list[str]]) -> list[dict]:
         from pathlib import PurePosixPath
 
-        if len(audio) != 1 and not subtitles and not any(codecs.values()):
-            return []
         remote = outils.remote_path(source)
         video = PurePosixPath(remote) if remote is not None else Path(source)
         suggestions = []
@@ -1285,35 +1316,47 @@ class Backend(QObject):
                 suggestions.append({"id": item_id, "episode": video.name, "audio": audio[0] if len(audio) == 1 else "", "subtitles": subtitles, **codecs})
         return suggestions
 
-    def _apply_nfo_audio(self, suggestion: dict) -> bool:
+    def _apply_nfo_attributes(self, suggestion: dict, report: str = "") -> bool:
         item = self.items[suggestion["id"]]
-        # Une piste analysée ne représente pas tout un pack.
-        if not suggestion["audio"] or item.meta is None or item.meta.multi_file:
+        if item.meta is None or len(self._nfo_video_paths(item)) != 1:
             return False
         category = self.catalog.categories.get(item.category_id)
         if category is None:
             return False
-        group = next((group for group in category.groups if group.slug == "langue-audio"), None)
-        if group is None or any(value in group.values for value in item.attribute_ids):
-            return False
-        if item.error and (item.error != item.category_error
-                           or not item.error.startswith("attribut obligatoire manquant :")):
-            return False
-        matches = [(value, label) for value, (_, label) in group.values.items()
-                   if core.attrs.norm(label) == core.attrs.norm(suggestion["audio"])]
-        if len(matches) != 1:
-            return False
-        value, label = matches[0]
-        item.attribute_ids.append(value)
-        item.attribute_labels.append(f"{group.label} : {label} (auto, NFO)")
+        features = core.attrs.features_from_nfo(report) if report else []
+        applied = False
+        for group in category.groups:
+            if group.slug not in {"langue-audio", "codec-audio", "codec-video", "sous-titres", "resolution", "dynamique"}:
+                continue
+            if any(value in group.values for value in item.attribute_ids):
+                continue
+            labels = suggestion.get(group.slug, [])
+            if group.slug == "langue-audio":
+                labels = [suggestion["audio"]] if suggestion["audio"] else []
+            elif group.slug == "sous-titres":
+                labels = suggestion["subtitles"]
+            values = [value for value, (_, label) in group.values.items()
+                      if any(core.attrs.norm(label) == core.attrs.norm(found) for found in labels)]
+            if not values and features:
+                detector = core.attrs.match_groups([replace(group, multiple=True)], [("NFO", features)])
+                values = detector.by_group.get(group.id, [])
+            if not values or (not group.multiple and len(values) != 1):
+                continue
+            item.attribute_ids.extend(values)
+            for value in values:
+                item.attribute_labels.append(f"{group.label} : {group.values[value][1]} (auto, NFO)")
+            applied = True
         item.existing_nfo_info = suggestion
-        missing = [g.label for g in category.groups if g.required
-                   and not any(value in g.values for value in item.attribute_ids)] if item.category_error else []
-        item.error = item.category_error = str(core.MissingAttributes(missing, [], [])) if missing else None
-        if not missing:
+        if report:
+            item.technical_report = report
+        if item.category_error and item.error == item.category_error and item.category_error.startswith("attribut obligatoire manquant :"):
+            missing = [g.label for g in category.groups if g.required
+                       and not any(value in g.values for value in item.attribute_ids)]
+            item.error = item.category_error = str(core.MissingAttributes(missing, [], [])) if missing else None
+        if not item.category_error and applied:
             item.extra["attributes"] = item.attribute_ids
         self.emit("row_updated", row=self._row(suggestion["id"]))
-        return True
+        return applied
 
     def _remote_create(self, options: dict, announce: str) -> None:
         source = outils.remote_path(str(options.get("source") or "")) or ""
@@ -1348,9 +1391,57 @@ class Backend(QObject):
         self.tool_busy = "create"
         self._refresh()
         self.emit("create_started", count=1)
-        threading.Thread(target=self._remote_create_worker,
-                         args=(method, source, destination, announce, profile, options.get("guided_scan")),
-                         daemon=True).start()
+        if method == "seedbox" and options.get("each") and isinstance(options.get("guided_scan"), dict):
+            target = self._remote_batch_create_worker
+            args = (source, destination, announce, options["guided_scan"])
+        else:
+            target = self._remote_create_worker
+            args = (method, source, destination, announce, profile, options.get("guided_scan"))
+        threading.Thread(target=target, args=args, daemon=True).start()
+
+    def _remote_batch_create_worker(self, source: str, destination: str, announce: str, guided_scan: dict) -> None:
+        import posixpath
+
+        made, errors = [], []
+        cancel = self.create_cancel.is_set
+        try:
+            data = self.seedbox.list_directory(outils.PREFIX + source)
+            if data.get("error") or data.get("truncated"):
+                raise ValueError(data.get("error") or "Le dossier est trop grand pour la création guidée.")
+            entries = [entry for entry in data["entries"] if self._guided_create_entry(entry["name"])]
+            for index, entry in enumerate(entries, 1):
+                core.seed.check_cancel(cancel)
+                name = entry["name"]
+                path = posixpath.join(source, name)
+                last = 0.0
+
+                def progress(done: int, total: int) -> None:
+                    nonlocal last
+                    now = time.monotonic()
+                    if now - last > 0.2 or done == total:
+                        self.queue.put(("create_progress", (index, len(entries), name, done, total, "")))
+                        last = now
+
+                try:
+                    target = self.seedbox.create_torrent(path, destination, announce, entry["dir"], progress, cancel)
+                    made.append(posixpath.basename(target))
+                except (ValueError, OSError, EOFError) as exc:
+                    errors.append(f"{name} : {exc}")
+        except core.seed.ScanCancelled:
+            pass
+        except Exception as exc:
+            errors.append(str(exc))
+        if not made and not errors and not cancel():
+            errors.append("Aucun contenu à partager dans ce dossier.")
+        self.queue.put(("remote_create_done", (
+            made, errors, outils.PREFIX + destination, outils.PREFIX + source, cancel(), guided_scan,
+        )))
+
+    @staticmethod
+    def _guided_create_entry(name: str) -> bool:
+        return not name.startswith(".") and not name.lower().endswith(
+            (".torrent", ".torrent.tmp", ".nfo", ".srt", ".ass", ".sub", ".jpg", ".jpeg", ".png")
+        )
 
     def _remote_create_worker(self, method: str, source: str, destination: str, announce: str,
                               profile: dict, guided_scan: dict | None = None) -> None:
@@ -1658,17 +1749,28 @@ class Backend(QObject):
                     merged[relative.as_posix()] = {**(core.find_override(relative, overrides) or {}), **manual}
                     item = core.build_preview(self.config, torrent_path, relative, merged, None, self.catalog,
                                               pack_kind=pack_kind, origin_path=origin_path)
+                if self.scan_options.get("guided") and item.meta and not manual and not forced:
+                    self._guided_category(item, overrides, relative, pack_kind)
                 if item.meta is not None and not core.matches_visibility(item.meta, visibility):
                     filtered += 1
                 else:
-                    if self.config.tmdb_mode != "site" or item.category_slug in {"series", "films"}:
+                    explicit_id = re.search(r"\[tmdbid-([0-9]+)\]", item.meta.name, re.I) if item.meta else None
+                    if self.config.tmdb_mode != "off" and item.category_slug in {"series", "films"}:
+                        if explicit_id:
+                            item.extra.setdefault("tmdb_id", explicit_id[1])
+                        if self.scan_options.get("guided") and item.extra.get("tmdb_id"):
+                            item.extra.setdefault("tmdb_type", "tv" if item.category_slug == "series" else "movie")
+                            item.extra["tmdb_lookup"] = True
+                            item.tmdb_note = f"TMDB : fiche nº {item.extra['tmdb_id']} identifiée"
+                        else:
+                            core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
+                    elif self.config.tmdb_mode != "site":
                         core.apply_tmdb(item, self.config, tmdb_client, overrides, relative)
                     if item.tmdb_season_counts and not manual:
                         override = core.find_override(relative, overrides)
                         core.validate_preview_category(item, self.config, override, forced, self.catalog,
                                                        pack_kind=pack_kind)
                     core.apply_site_tmdb(item, self.config)
-                    explicit_id = re.search(r"\[tmdbid-(\d+)\]", item.meta.name, re.I) if item.meta else None
                     tmdb_id = item.extra.get("tmdb_id") or (explicit_id[1] if explicit_id else None)
                     tmdb_type = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
                     if tmdb_id:
@@ -1680,16 +1782,11 @@ class Backend(QObject):
                     if item.meta is not None:
                         item.client_data_dir = outils.resolve_client_folder(item.meta, self._client_candidates(item), self.seedbox, cancel)
                         if item.client_data_dir:
-                            if (self.scan_options.get("guided") and item.category_slug in {"films", "series"}
-                                    and not item.meta.multi_file and item.nfo is None and not manual):
-                                category = self.catalog.categories.get(item.category_id)
-                                missing_codecs = any(
-                                    group.slug in {"codec-video", "codec-audio"}
-                                    and not any(value in group.values for value in item.attribute_ids)
-                                    for group in (category.groups if category else [])
-                                )
+                            guided_media = self.scan_options.get("guided") and item.category_slug in {"films", "series"}
+                            missing_technical = self._missing_technical_groups(item) if guided_media and not manual else []
+                            if missing_technical and not item.meta.multi_file:
                                 video = next(iter(self._nfo_video_paths(item)), "")
-                                if missing_codecs and video:
+                                if video:
                                     core.seed.check_cancel(cancel)
                                     try:
                                         report = outils.media_report(base_dir(), video, self.seedbox)["description"]
@@ -1698,10 +1795,11 @@ class Backend(QObject):
                                             override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
                                             core.validate_preview_category(item, self.config, override, forced, self.catalog, pack_kind=pack_kind)
                                     except (OSError, ValueError, EOFError) as exc:
-                                        self.queue.put(("info", f"Analyse des codecs indisponible : {exc}"))
+                                        self.queue.put(("info", f"Analyse technique indisponible : {exc}"))
                             if (item.category_slug in {"series", "films"} and item.meta.multi_file
                                     and item.category_error and not manual
-                                    and any(group in item.category_error for group in ("Résolution", "Langue audio"))):
+                                    and (any(group.slug in {"resolution", "langue-audio"} for group in missing_technical) if guided_media else
+                                         any(group in item.category_error for group in ("Résolution", "Langue audio")))):
                                 item.technical_features = outils.sample_pack_nfo(item.meta, item.client_data_dir, self.seedbox, cancel)
                                 if item.technical_features:
                                     override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
@@ -1723,6 +1821,34 @@ class Backend(QObject):
         except Exception as exc:  # noqa: BLE001
             self.queue.put(("scan_cancelled", None) if self.scan_cancel.is_set() else ("scan_fatal", str(exc)))
 
+    def _guided_category(self, item, overrides: dict, relative: Path, pack_kind: Optional[str]) -> None:
+        override = overrides.get("hash:" + item.meta.info_hash.lower()) or core.find_override(relative, overrides)
+        if override and any(override.get(key) for key in ("category", "category_id", "categorie", "catégorie")):
+            return
+        videos = core.pack_videos(item.meta)
+        if videos and item.category_slug in {"", "autres", "films"} and any(
+            core.tmdb.parse_release_name(parts[-1]).kind == "tv" for parts in videos
+        ):
+            core.validate_preview_category(item, self.config, override, "series", self.catalog, pack_kind=pack_kind)
+        elif videos and item.category_slug in {"", "autres"}:
+            item.category_id = None
+            item.category_slug = ""
+            item.error = item.category_error = "Choisissez la catégorie Films ou Séries."
+        elif not videos and item.category_slug in {"", "autres"}:
+            suffixes = {Path(parts[-1]).suffix.lower() for parts, _ in item.meta.files if parts}
+            fallback = "livres-bd" if suffixes & {".epub", ".pdf", ".mobi", ".azw3", ".cbz", ".cbr", ".m4b"} else "autres"
+            if self.catalog.lookup(fallback) is not None:
+                core.validate_preview_category(item, self.config, override, fallback, self.catalog, pack_kind=pack_kind)
+
+    @staticmethod
+    def _guided_season(item) -> Optional[tuple[str, int]]:
+        if not item.meta or item.category_slug != "series":
+            return None
+        parsed = core._tmdb_release(item)
+        if parsed.season and parsed.query and not core.season_range(item.meta.name):
+            return (parsed.query.casefold(), parsed.season)
+        return None
+
     def _client_candidates(self, item) -> list[str]:
         data_dir = str(self.scan_options.get("data_dir") or "")
         try:
@@ -1736,6 +1862,16 @@ class Backend(QObject):
 
     # ------------------------------------------------------------------ lignes
 
+    def _missing_technical_groups(self, item) -> list:
+        category = self.catalog.categories.get(item.category_id)
+        if not category:
+            return []
+        measured = {"codec-audio", "codec-video", "langue-audio", "resolution", "dynamique", "sous-titres"}
+        return [
+            group for group in category.groups if group.required and group.slug in measured
+            and not any(value in group.values for value in item.attribute_ids)
+        ]
+
     def _row(self, item_id: int) -> dict:
         item = self.items[item_id]
         meta = item.meta
@@ -1748,10 +1884,19 @@ class Backend(QObject):
         else:
             status, warning = "ok", ""
         # Les messages du moteur parlent du tableau de l'ancienne fenêtre.
-        warning = re.sub(r"\s*\(double-cliquez[^)]*\)", " : à choisir avec « Corriger »", warning)
+        guided = self.scan_options.get("guided")
+        warning = re.sub(r"\s*\(double-cliquez[^)]*\)", "" if guided else " : à choisir avec « Corriger »", warning)
         result = getattr(item, "_desktop_result", None)
         if result:
             status, warning = result
+        category = self.catalog.categories.get(item.category_id)
+        versions = getattr(item, "existing_versions", None) if guided else None
+        suggested = core.suggest_veldra_title(item)[:255] if meta and guided else ""
+        missing_audio = bool(item.category_error and category and any(
+            group.required and group.slug == "langue-audio"
+            and not any(value in group.values for value in item.attribute_ids)
+            for group in category.groups
+        ))
         return {
             "id": item_id,
             "file": item.path.name,
@@ -1771,6 +1916,17 @@ class Backend(QObject):
             "nfo_source": next(iter(self._nfo_video_paths(item)), ""),
             "existing_nfo": getattr(item, "existing_nfo_info", {}),
             "editable": meta is not None,
+            "category_error": bool(item.category_error),
+            "missing_audio": missing_audio,
+            "missing_technical": [group.label for group in self._missing_technical_groups(item)] if guided else [],
+            "video": bool(meta and core.pack_videos(meta)),
+            "suggested": suggested,
+            "tmdb_note": item.tmdb_note or "",
+            "tmdb_id": item.extra.get("tmdb_id") or "",
+            "tmdb_type": item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie"),
+            "season": self._guided_season(item) if guided else None,
+            "existing_versions": versions,
+            "possible_duplicate": self._possible_duplicate(item, suggested, versions),
         }
 
     @Slot(int, result=str)
@@ -1831,10 +1987,13 @@ class Backend(QObject):
             "title": item.title,
             "category_id": item.category_id,
             "chosen": list(item.attribute_ids),
+            "tmdb_query": core._tmdb_release(item).query,
             "description": item.description,
             "categories": categories,
             "connected": self.connected,
             "has_manual": item.meta.info_hash in self.manual,
+            "tmdb_id": item.extra.get("tmdb_id") or "",
+            "season": self._guided_season(item),
             "min_description": core.DESCRIPTION_MIN_LENGTH,
         }, ensure_ascii=False)
 
@@ -1847,13 +2006,20 @@ class Backend(QObject):
             payload = json.loads(payload_json)
         except ValueError:
             return "Données invalides."
-        override: dict[str, str] = {}
+        override: dict[str, str] = dict(self.manual.get(item.meta.info_hash, {})) if self.scan_options.get("guided") else {}
         title = str(payload.get("title") or "").strip()
         if title and title != item.title:
             override["title"] = title
         category = str(payload.get("category") or "")
         if category:
             override["category"] = category
+        if "tmdb_id" in payload:
+            tmdb_id = str(payload.get("tmdb_id") or "").strip()
+            if tmdb_id:
+                if category not in {"films", "series"} or not re.fullmatch(r"[1-9][0-9]{0,9}", tmdb_id):
+                    return "Saisissez l’identifiant numérique d’une fiche TMDB dans la catégorie Films ou Séries."
+                override["tmdb_id"] = tmdb_id
+                override["tmdb_type"] = "tv" if category == "series" else "movie"
         tokens = [str(t) for t in payload.get("tokens") or []]
         if tokens:
             override["attributes"] = ",".join(tokens)
@@ -1863,8 +2029,26 @@ class Backend(QObject):
                 return f"Description trop courte : au moins {core.DESCRIPTION_MIN_LENGTH} caractères."
             override["description"] = description
         rule_text = str(payload.get("rule") or "").strip()
+        season = self._guided_season(item) if payload.get("share_season") is True else None
         self._apply_manual(item_id, override, rule_text, tokens)
+        if season:
+            self._share_guided_season(item_id, season, override, tokens)
         return self.items[item_id].category_error or ""
+
+    def _share_guided_season(self, item_id: int, season: tuple[str, int], override: dict, tokens: list[str]) -> None:
+        audio = [token for token in tokens if token.startswith("langue-audio:")]
+        for other_id in self.order:
+            other = self.items[other_id]
+            if other_id == item_id or self._guided_season(other) != season or getattr(other, "_desktop_result", None):
+                continue
+            row = self._row(other_id)
+            shared = dict(self.manual.get(other.meta.info_hash, {}))
+            if audio and row["missing_audio"]:
+                shared["attributes"] = ",".join([*self._attribute_tokens(other), *audio])
+            if override.get("tmdb_id") and not other.extra.get("tmdb_id"):
+                shared.update(tmdb_id=override["tmdb_id"], tmdb_type="tv")
+            if shared != self.manual.get(other.meta.info_hash, {}):
+                self._apply_manual(other_id, shared, "", [])
 
     @Slot(int)
     def resetEdit(self, item_id: int) -> None:  # noqa: N802
@@ -1908,15 +2092,41 @@ class Backend(QObject):
         new = core.build_preview(self.config, item.path, relative, merged, None, self.catalog,
                                  origin_path=item.origin_path)
         core.apply_site_tmdb(new, self.config)
-        new.existing_versions = getattr(item, "existing_versions", None)
+        same_category = new.category_slug == item.category_slug
+        tmdb_id = new.extra.get("tmdb_id")
+        previous_id = item.extra.get("tmdb_id")
+        if same_category and not tmdb_id and override:
+            for key in ("tmdb_id", "tmdb_type", "tmdb_lookup", "imdb_id", "tvdb_id", "_fallback_description"):
+                if key in item.extra:
+                    new.extra[key] = item.extra[key]
+            new.tmdb_note = item.tmdb_note
+            new.tmdb_genres = item.tmdb_genres
+            if not override.get("description") and item.extra.get("tmdb_lookup"):
+                new.description = item.description
+        if tmdb_id and new.category_slug in {"films", "series"}:
+            new.extra["tmdb_lookup"] = True
+            new.tmdb_note = f"TMDB : fiche nº {tmdb_id} sélectionnée"
+        same_identity = same_category and str(new.extra.get("tmdb_id") or "") == str(previous_id or "")
+        new.existing_versions = getattr(item, "existing_versions", None) if same_identity else None
         new.client_data_dir = item.client_data_dir
         new.technical_report = item.technical_report
         if new.technical_report:
             core.validate_preview_category(new, self.config, merged[relative.as_posix()], None, self.catalog)
         new.existing_nfo_info = getattr(item, "existing_nfo_info", {})
+        if item.error and item.error.startswith("pas en seed") and not new.error:
+            new.error = item.error
         if item.seed_note and not new.error:
             new.seed_note = item.seed_note
         self.items[item_id] = new
+        if not same_identity and tmdb_id and self.connected:
+            config = replace(self.config, timeout_seconds=5)
+            kind = new.extra.get("tmdb_type") or ("tv" if new.category_slug == "series" else "movie")
+
+            def lookup_versions() -> None:
+                versions = core.existing_versions(config, tmdb_id, kind)
+                self.queue.put(("guided_versions", (item_id, new, versions)))
+
+            threading.Thread(target=lookup_versions, daemon=True).start()
         self.log(f"Corrigé : {item.path.name}" + (f" — {new.error}" if new.error else ""), "ok" if not new.error else "warn")
         self.emit("row_updated", row=self._row(item_id))
         self._refresh()
@@ -1929,11 +2139,18 @@ class Backend(QObject):
     def _refresh(self) -> None:
         sendable = sum(1 for i in self.order if self._sendable(self.items[i]))
         errors = sum(1 for i in self.order if not self._sendable(self.items[i]))
+        already = []
+        if self.scan_options.get("guided") and self.order and not self.scanning and not self.publishing:
+            try:
+                uploads = core.load_state(self.state_path)["uploads"]
+                already = [i for i in self.order if self.items[i].meta and self.items[i].meta.info_hash in uploads]
+            except SystemExit:
+                pass  # publishStart displays the state-file error.
         self.emit(
             "status", connected=self.connected, scanning=self.scanning, publishing=self.publishing,
             creating=self.creating, tool=self.tool_busy, sendable=sendable, errors=errors, total=len(self.order),
             can_publish=self.connected and not self.scanning and not self.publishing and not self.upload_blocked and sendable > 0,
-            blocked=self.upload_blocked or "",
+            blocked=self.upload_blocked or "", already=already,
         )
 
     @Slot(result=str)
@@ -1965,15 +2182,56 @@ class Backend(QObject):
             "minutes": round(len(to_send) * max(self.config.delay_seconds, 0) / 60),
         }, ensure_ascii=False)
 
-    def _publish_draft(self, item_id: int) -> dict:
-        item = self.items[item_id]
-        versions = getattr(item, "existing_versions", None)
+    @Slot(result=str)
+    def publicationRequests(self) -> str:  # noqa: N802
+        if not self.connected:
+            return "[]"
+        return json.dumps(core.open_content_requests(replace(self.config, timeout_seconds=2)), ensure_ascii=False)
+
+    @Slot(int, int, str)
+    def searchGuideTmdb(self, request_id: int, item_id: int, title: str) -> None:  # noqa: N802
+        from urllib.parse import urlencode
+
+        item = self.items.get(item_id)
+        if not item or item.category_slug not in {"films", "series"} or not title.strip():
+            self.emit("content_result", request_id=request_id, data={"error": "Saisis un titre de film ou de série."})
+            return
+        kind = "tv" if item.category_slug == "series" else "movie"
+        if not self.connected or not self.config.token:
+            self.emit("content_result", request_id=request_id, data={"error": "Connecte-toi à Veldra pour rechercher une fiche."})
+            return
+        config = replace(self.config, timeout_seconds=8)
+        query = urlencode({"q": title.strip()[:255], "tmdb_type": kind})
+
+        def search() -> None:
+            try:
+                response = core.api_get_json(config, f"/api/v1/tmdb/recherche?{query}")
+                rows = response.get("results") if isinstance(response, dict) else None
+                if not isinstance(rows, list):
+                    raise ValueError("Résultats absents")
+                data = {"results": [row for row in rows[:20] if isinstance(row, dict)
+                                    and type(row.get("id")) is int and row["id"] > 0
+                                    and isinstance(row.get("title"), str)]}
+            except (SystemExit, OSError, ValueError):
+                data = {"error": "La recherche TMDB via Veldra est indisponible. Tu peux toujours saisir un lien ou un identifiant."}
+            self.queue.put(("content_result", (request_id, data)))
+
+        threading.Thread(target=search, daemon=True).start()
+
+    def _possible_duplicate(self, item, suggested: str, versions) -> bool:
+        if not versions:
+            return False
         tmdb_type = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
         prepared = {}
         for token in self._attribute_tokens(item):
             group, separator, value = token.partition(":")
             if separator:
                 prepared.setdefault(group, []).append(value)
+        return any(core.matching_version(prepared, version, tmdb_type, suggested or item.title) for version in versions)
+
+    def _publish_draft(self, item_id: int) -> dict:
+        item = self.items[item_id]
+        versions = getattr(item, "existing_versions", None)
         suggested = core.suggest_veldra_title(item)[:255]
         default = item.title
         if item.meta and default in (item.meta.name, item.path.stem):
@@ -1998,9 +2256,10 @@ class Backend(QObject):
                 report_warning = result.get("error", "")
         return {
             "id": item_id, "file": item.path.name, "title": default, "original_title": item.title, "suggested": suggested,
+            "category": item.category_slug, "tmdb_id": item.extra.get("tmdb_id"),
+            "tmdb_type": item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie"),
             "existing_versions": versions,
-            "possible_duplicate": any(core.matching_version(prepared, version, tmdb_type, suggested or item.title)
-                                      for version in versions or []),
+            "possible_duplicate": self._possible_duplicate(item, suggested, versions),
             "description": description, "description_note": item.extra.get("_description_note", ""),
             "has_nfo": item.nfo is not None,
             "report_inserted": report_inserted, "report_warning": report_warning,
@@ -2139,7 +2398,25 @@ class Backend(QObject):
 
     @Slot(str, result=str)
     def publishStart(self, drafts_json: str) -> str:  # noqa: N802
-        if not self.connected or self.publishing or self.scanning or self.tool_busy or self.upload_blocked:
+        return self._publish_start(drafts_json)
+
+    @Slot(str, result=str)
+    def publishGuided(self, selection_json: str) -> str:  # noqa: N802
+        return self._publish_start(selection_json, guided=True)
+
+    @Slot(int, int, result=str)
+    def retryPublicationRequest(self, item_id: int, request_id: int) -> str:  # noqa: N802
+        item = self.items.get(item_id)
+        if not item or not getattr(item, "_request_closed", False):
+            return "Ce dépôt ne peut plus être repris."
+        return self._publish_start(json.dumps({item_id: {
+            "title": item.title, "description": item.description, "request_id": request_id,
+            "generated_report": item.extra.get("_generated_nfo", ""),
+            "force_pending": item.extra.get("_force_pending", False),
+        }}), guided=getattr(item, "_request_guided", False), retry=True)
+
+    def _publish_start(self, drafts_json: str, guided: bool = False, retry: bool = False) -> str:
+        if not self.connected or self.publishing or self.scanning or self.creating or self.tool_busy or self.upload_blocked:
             return "La publication est indisponible pour le moment."
         if self.config.require_seed_verification and not self.seeding.enabled:
             return "Indiquez le dossier des données et activez leur vérification avant publication."
@@ -2150,12 +2427,25 @@ class Backend(QObject):
         uploads = state["uploads"]
         to_send = [i for i in self.order if self._sendable(self.items[i])
                    and self.items[i].meta.info_hash not in uploads]  # type: ignore[union-attr]
-        if not to_send:
-            return "Aucun fichier valide à publier."
         try:
             drafts = json.loads(drafts_json)
         except ValueError:
             return "Aperçu de publication invalide."
+        if guided or retry:
+            # Les entrées choisies doivent toujours être publiables au moment du clic.
+            if not isinstance(drafts, dict) or not set(drafts).issubset({str(i) for i in to_send}):
+                return "La liste des torrents a changé. Vérifiez la sélection."
+            to_send = [i for i in to_send if str(i) in drafts]
+            if guided and not retry:
+                drafts = {
+                    str(i): {
+                        "title": drafts[str(i)].get("title") if isinstance(drafts[str(i)], dict) else drafts[str(i)],
+                        "request_id": drafts[str(i)].get("request_id") if isinstance(drafts[str(i)], dict) else None,
+                        "description": self.items[i].description, "force_pending": True,
+                    } for i in to_send
+                }
+        if not to_send:
+            return "Aucun fichier valide à publier."
         if not isinstance(drafts, dict) or set(drafts) != {str(i) for i in to_send}:
             return "La liste des torrents a changé. Fermez cet aperçu et ouvrez-le à nouveau."
         validated = {}
@@ -2163,6 +2453,9 @@ class Backend(QObject):
             draft = drafts[str(i)]
             if not isinstance(draft, dict):
                 return "Aperçu de publication invalide."
+            request_id = draft.get("request_id")
+            if request_id is not None and (type(request_id) is not int or request_id < 0):
+                return "Demande de contenu invalide."
             title = draft.get("title")
             description = draft.get("description")
             item = self.items[i]
@@ -2192,12 +2485,17 @@ class Backend(QObject):
             item.extra["_generated_nfo"] = generated
             item.extra["_description_note"] = note
             item.extra["_force_pending"] = drafts[str(i)].get("force_pending") is True
+            item.extra.pop("request_id", None)
+            if request_id := drafts[str(i)].get("request_id"):
+                item.extra["request_id"] = request_id
+            item._request_closed = False
             if title != item.title or description != item.description:
                 item.title = title
                 item.description = description
                 self.emit("row_updated", row=self._row(i))
         report_path = base_dir() / f"upload-report-{datetime.now():%Y%m%d-%H%M%S}.csv"
         self.publishing = True
+        self.guided_publication = guided
         self.stop_requested.clear()
         self._refresh()
         self.log(f"Publication de {len(to_send)} fichier(s)… rapport : {report_path}")
@@ -2222,7 +2520,12 @@ class Backend(QObject):
                     break
                 item = self.items[item_id]
                 self.queue.put(("publish_progress", (index, len(ids), item.path.name)))
-                core.apply_seed_check(item, self.seeding)
+                seeding = self.seeding
+                if self.guided_publication and item.client_data_dir:
+                    remote = outils.remote_path(item.client_data_dir)
+                    seeding = replace(seeding, data_dir=None if remote else Path(item.client_data_dir),
+                                      remote_verify=self.seedbox.verifier(remote, self.stop_requested.is_set) if remote else None)
+                core.apply_seed_check(item, seeding)
                 if item.error:
                     self.queue.put(("log", (f"{item.path.name} : {item.error}", "warn")))
                     self.queue.put(("row_updated_seed", item_id))
@@ -2230,7 +2533,16 @@ class Backend(QObject):
                     report.add(file=item.path, info_hash=item.meta.info_hash, title=item.title,
                                category=item.category_slug, status="failed", message=item.error)
                     continue
+                check_tmdb = self.guided_publication and item.extra.get("tmdb_lookup")
                 result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
+                if check_tmdb and result.counter in ("sent", "pending"):
+                    response_tmdb = (result.response or {}).get("tmdb") or {}
+                    if isinstance(response_tmdb, dict) and response_tmdb.get("status") == "applied":
+                        result.message = (result.message + core._tmdb_summary(response_tmdb)).strip(" —")
+                    else:
+                        note = "Rattachement TMDB à vérifier sur la fiche Veldra."
+                        result.message = " ".join(filter(None, (result.message, note)))
+                        result.label += " — " + note
                 counters[result.counter] = counters.get(result.counter, 0) + 1
                 if result.counter in ("sent", "pending"):
                     submitted_ids.append(item_id)
@@ -2358,7 +2670,18 @@ class Backend(QObject):
             if not source.is_dir():
                 self.emit("alert", title="Dossier attendu", message="Cette option demande un dossier.")
                 return
-            sources = sorted(p for p in source.iterdir() if not p.name.startswith(".") and not p.is_symlink() and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo")))
+            try:
+                guided = isinstance(options.get("guided_scan"), dict)
+                sources = sorted(p for p in source.iterdir() if not p.is_symlink() and (
+                    self._guided_create_entry(p.name) if guided else
+                    not p.name.startswith(".") and not p.name.lower().endswith((".torrent", ".torrent.tmp", ".nfo"))
+                ))
+            except OSError as exc:
+                self.emit("alert", title="Dossier inaccessible", message=str(exc))
+                return
+            if not sources:
+                self.emit("alert", title="Dossier vide", message="Aucun contenu à partager dans ce dossier.")
+                return
         else:
             sources = [source]
         announce = self.account.announce_urls[0] if self.account and self.account.announce_urls else ""
@@ -2530,6 +2853,15 @@ class Backend(QObject):
         elif kind == "content_result":
             request_id, data = payload
             self.emit("content_result", request_id=request_id, data=data)
+        elif kind == "guided_versions":
+            item_id, item, versions = payload
+            if self.items.get(item_id) is item:
+                item.existing_versions = versions
+                self.emit("row_updated", row=self._row(item_id))
+        elif kind == "client_health":
+            request, ok = payload
+            if request == self.client_probe_id:
+                self.emit("client_health", state="connected" if ok else "unavailable")
         elif kind == "seedbox_fingerprint":
             self.seedbox_connecting = False
             values, fingerprint = payload
@@ -2561,10 +2893,11 @@ class Backend(QObject):
             tool, message, ok, *details = payload
             self.tool_busy = ""
             self.log(message, "ok" if ok else "warn")
-            suggestions = self._nfo_track_suggestions(*details) if details else []
+            suggestions = self._nfo_track_suggestions(*details[:4]) if details else []
             if tool == "nfo" and ok and self.prefs.get("ui_mode", "guide") == "guide":
+                report = details[4] if len(details) > 4 else ""
                 for suggestion in suggestions:
-                    suggestion["applied"] = self._apply_nfo_audio(suggestion)
+                    suggestion["applied"] = self._apply_nfo_attributes(suggestion, report)
             self.emit("tool_done", tool=tool, message=message, ok=ok, suggestions=suggestions)
             self._refresh()
         elif kind == "remote_create_done":
@@ -2631,6 +2964,9 @@ class Backend(QObject):
         elif kind == "published":
             item_id, result = payload
             item = self.items[item_id]
+            item._request_closed = result.report_status == "request_closed"
+            item._request_accepted = result.http_status == 201
+            item._request_guided = self.guided_publication
             ok = result.counter in ("sent", "pending", "probable")
             item._desktop_result = ("sent" if ok else "failed", result.label)  # type: ignore[attr-defined]
             self.log(f"  {item.path.name} : {result.label}", "ok" if ok else "warn")
@@ -2647,7 +2983,14 @@ class Backend(QObject):
             self.publishing = False
             self.log(("Publication arrêtée" if stopped else "Publication terminée") + f" — {summary}.", "ok")
             self.log(f"Rapport : {report_path}")
-            self.emit("publish_done", summary=summary, stopped=stopped, report=str(report_path), submitted_ids=submitted_ids)
+            self.guided_publication = False
+            self.emit("publish_done", summary=summary, stopped=stopped, report=str(report_path),
+                      submitted_ids=submitted_ids,
+                      fulfilled_request=any(self.items[i].extra.get("request_id") and
+                                           getattr(self.items[i], "_request_accepted", False) for i in submitted_ids),
+                      closed_requests=[{"id": i, "file": self.items[i].path.name,
+                                        "request_id": self.items[i].extra["request_id"]}
+                                       for i in self.order if getattr(self.items[i], "_request_closed", False)])
             self._refresh()
         elif kind == "create_progress":
             index, count, name, done, total, *reste = payload
@@ -2877,6 +3220,11 @@ class DesktopWindow(QMainWindow):
         self.channel.registerObject("backend", self.backend)
         self._inject_webchannel(self.shell.page())
         host = os.environ.get("VELDRA_UPLOAD_WEBVIEW2_HOST")
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            packaged_host = Path(sys._MEIPASS) / "webview2" / "UploadHost.exe"
+            if packaged_host.is_file():
+                host = host or str(packaged_host)
+                os.environ.setdefault("VELDRA_UPLOAD_WEBVIEW2_SITE", "1")
         self.webview2 = WebView2Transport(self, host) if host else None
         if self.webview2:
             self.channel.connectTo(self.webview2)
@@ -3028,7 +3376,8 @@ class DesktopWindow(QMainWindow):
             if not self.allow_close:
                 self.backend.emit("confirm_quit")
             return
-        self.backend.save_prefs()
+        if not self.self_test:
+            self.backend.save_prefs()
         self.backend.scan_cancel.set()
         self.backend.seedbox.close()
         self.backend._clear_stage()
@@ -3095,16 +3444,22 @@ def self_test(timeout: float = 45.0) -> int:
     """Vérifie que l'interface s'ouvre et que la page parle à Python (CI)."""
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
     window = DesktopWindow(self_test=True)
     window.resize(MIN_WIDTH, MIN_HEIGHT)
-    window.show()
+    if window.webview2:
+        window.webview2.start()
+    else:
+        window.show()
     started = time.monotonic()
     result = {"code": 1}
 
     def poll() -> None:
-        if window.ui_ready:
+        if window.ui_ready and window.webview2 and window.webview2.fallback:
+            print("Interface bureau : WebView2 indisponible", file=sys.stderr, flush=True)
+        elif window.ui_ready:
             result["code"] = 0
-            print("Interface bureau : OK", flush=True)
+            print("Interface WebView2 : OK" if window.webview2 else "Interface bureau : OK", flush=True)
         elif time.monotonic() - started < timeout:
             QTimer.singleShot(200, poll)
             return
@@ -3112,7 +3467,10 @@ def self_test(timeout: float = 45.0) -> int:
             print("Interface bureau : la page ne répond pas", file=sys.stderr, flush=True)
         window.allow_close = True
         window.close()
-        app.quit()
+        if window.webview2 and not window.webview2.fallback:
+            QTimer.singleShot(3000, app.quit)
+        else:
+            app.quit()
 
     QTimer.singleShot(200, poll)
     app.exec()
@@ -3125,11 +3483,6 @@ def launch_desktop(initial_dir: Optional[Path] = None, visibility: Optional[str]
     # Chromium : pas de bac à sable GPU capricieux sur les vieux pilotes, et
     # une échelle correcte sur les écrans haute densité.
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-logging")
-    if sys.platform == "win32" and getattr(sys, "frozen", False):
-        webview_host = Path(sys._MEIPASS) / "webview2" / "UploadHost.exe"
-        if webview_host.is_file():
-            os.environ.setdefault("VELDRA_UPLOAD_WEBVIEW2_HOST", str(webview_host))
-            os.environ.setdefault("VELDRA_UPLOAD_WEBVIEW2_SITE", "1")
     QApplication.setApplicationName(APP_TITLE)
     QApplication.setOrganizationName("Veldra")
     app = QApplication.instance() or QApplication(sys.argv)

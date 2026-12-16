@@ -322,6 +322,129 @@ class BackendTests(unittest.TestCase):
         backend.seedbox.save_torrent.assert_not_called()
         backend._clear_stage()
 
+    def test_guided_publishes_selection_with_tmdb_and_without_report(self) -> None:
+        backend, events = self.make_backend()
+        folder = Path(self.tmp.name) / "guided-test"
+        folder.mkdir(exist_ok=True)
+        backend.state_path = folder / "state.json"
+        path = next(p for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
+        for item_id in (1, 2):
+            backend.items[item_id] = core.PreviewItem(
+                path, meta=core.read_torrent(path), category_id=1, category_slug="films", title="Film original",
+                extra={"tmdb_id": "42", "tmdb_type": "movie", "tmdb_lookup": True},
+            )
+        backend.items[3] = core.PreviewItem(folder / "vide.torrent", error="Le fichier .torrent est vide.")
+        backend.order = [1, 2, 3]
+        backend.connected = True
+        backend.config.require_seed_verification = False
+        backend.config.seeders_check_after_upload = False
+
+        calls = []
+        urls = []
+
+        def fake_request(method, url, token, timeout, *, body=None, content_type=None):
+            if method == "GET":
+                return 403, b"{}"
+            calls.append(body)
+            urls.append(url)
+            if len(calls) == 1:
+                return 409, json.dumps({"message": core.REQUEST_CLOSED}).encode()
+            return 201, json.dumps({
+                "id": 21, "status": "pending", "tmdb": {"status": "applied", "title": "Le film"},
+            }).encode()
+
+        with patch.object(self.desktop, "base_dir", return_value=folder), patch.object(core, "_request", fake_request):
+            self.assertIn("sélection", backend.publishGuided('{"3":"Torrent vide"}'))
+            self.assertEqual(backend.publishGuided('{"1":{"title":"Titre validé","request_id":5}}'), "")
+            closed = self.pump_until(backend, events, "publish_done")
+            self.assertEqual(closed["closed_requests"][0]["id"], 1)
+            self.assertEqual(closed["submitted_ids"], [])
+            events.clear()
+            self.assertEqual(backend.retryPublicationRequest(1, 0), "")
+            done = self.pump_until(backend, events, "publish_done")
+        self.assertEqual(done["submitted_ids"], [1])
+        self.assertFalse(backend.tool_busy)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(url.endswith("/api/v1/torrents/en-attente") for url in urls))
+        self.assertIn(b'name="request_id"\r\n\r\n5', calls[0])
+        self.assertNotIn(b'name="request_id"', calls[1])
+        for field, value in (("tmdb_id", "42"), ("tmdb_lookup", "1"), ("title", "Titre validé")):
+            self.assertIn(f'name="{field}"\r\n\r\n{value}'.encode(), calls[1])
+        self.assertNotIn(b'name="nfo"', calls[1])
+        self.assertIn("Le film", Path(done["report"]).read_text(encoding="utf-8-sig"))
+        self.assertEqual(backend.items[2].title, "Film original")
+
+    def test_guided_tmdb_search_returns_selectable_movie_ids(self) -> None:
+        backend, events = self.make_backend()
+        backend.items[1] = core.PreviewItem(Path("film.torrent"), category_slug="films")
+        backend.connected = True
+        backend.config.token = "test-token"
+        with patch.object(core, "api_get_json", return_value={"results": [
+            {"id": 42, "title": "Le film", "year": 2023},
+        ]}) as request:
+            backend.searchGuideTmdb(10, 1, "Le film")
+            event = self.pump_until(backend, events, "content_result")
+        self.assertEqual(event["request_id"], 10)
+        self.assertEqual(event["data"]["results"], [{"id": 42, "title": "Le film", "year": 2023}])
+        self.assertEqual(request.call_args.args[0].token, "test-token")
+        self.assertEqual(request.call_args.args[1], "/api/v1/tmdb/recherche?q=Le+film&tmdb_type=movie")
+
+    def test_guided_seedbox_batch_uses_each_payload_and_parent(self) -> None:
+        backend, _ = self.make_backend()
+        backend.seedbox = Mock()
+        backend.seedbox.list_directory.return_value = {"entries": [
+            {"name": "Film.mkv", "dir": False},
+            {"name": "Serie.S01", "dir": True},
+            {"name": "Livre.epub", "dir": False},
+            {"name": "Film.mkv.nfo", "dir": False},
+            {"name": "vide.torrent", "dir": False},
+        ]}
+        backend.seedbox.create_torrent.side_effect = lambda path, *_: path + ".torrent"
+        options = {"tmdb_mode": "site"}
+        backend._remote_batch_create_worker("/volume1/lot", "/volume1/torrents", "announce", options)
+        self.assertEqual(
+            [(call.args[0], call.args[3]) for call in backend.seedbox.create_torrent.call_args_list],
+            [("/volume1/lot/Film.mkv", False), ("/volume1/lot/Serie.S01", True), ("/volume1/lot/Livre.epub", False)],
+        )
+        self.assertEqual(backend.queue.get_nowait(), ("remote_create_done", (
+            ["Film.mkv.torrent", "Serie.S01.torrent", "Livre.epub.torrent"],
+            [], "sftp:/volume1/torrents", "sftp:/volume1/lot", False, options,
+        )))
+
+    def test_guided_categories_for_ambiguous_video_and_ebook(self) -> None:
+        backend, _ = self.make_backend()
+        folder = Path(self.tmp.name) / "mixed-test"
+        folder.mkdir(exist_ok=True)
+        backend.config.default_category = "autres"
+        cases = {
+            "Video.mkv": ("", True),
+            "Film.2024.1080p.mkv": ("films", False),
+            "Serie.S02E03.mkv": ("series", False),
+            "Livre.azw3": ("livres-bd", False),
+            "Archive.zip": ("autres", False),
+        }
+        for name, (category, blocked) in cases.items():
+            with self.subTest(name=name):
+                source = folder / name
+                source.write_bytes(b"fixture")
+                target = create.create_torrent(source, folder, "").path
+                item = core.build_preview(backend.config, target, Path(target.name), {}, None, backend.catalog)
+                backend._guided_category(item, {}, Path(target.name), None)
+                self.assertEqual(item.category_slug, category)
+                self.assertEqual(bool(item.error), blocked)
+
+    def test_guided_probe_targets_required_technical_attributes(self) -> None:
+        backend, _ = self.make_backend()
+        groups = [
+            core.AttributeGroup(1, "codec-audio", "Codec audio", True, False, {11: ("aac", "AAC")}),
+            core.AttributeGroup(2, "langue-audio", "Langue audio", True, False, {22: ("vo", "VO")}),
+            core.AttributeGroup(3, "genre", "Genre", True, False, {33: ("action", "Action")}),
+            core.AttributeGroup(4, "codec-video", "Codec vidéo", False, False, {44: ("av1", "AV1")}),
+        ]
+        backend.catalog = core.Catalog(categories={1: core.Category(1, "films", "Films", groups=groups)})
+        item = core.PreviewItem(Path("film.torrent"), category_id=1, attribute_ids=[11])
+        self.assertEqual([group.slug for group in backend._missing_technical_groups(item)], ["langue-audio"])
+
     def test_publish_prepare_with_generated_report_and_empty_description(self) -> None:
         backend, _ = self.make_backend()
         path = next(p for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
@@ -342,14 +465,17 @@ class BackendTests(unittest.TestCase):
         self.assertIn("Description de secours", draft["description"])
         self.assertIn(item.technical_report, draft["description"])
 
-    def test_guided_nfo_applies_missing_audio_without_manual_edit(self) -> None:
+    def test_guided_nfo_applies_missing_language_and_codec_without_manual_edit(self) -> None:
         backend, events = self.make_backend()
         group = core.AttributeGroup(
             id=1, slug="langue-audio", name="Langue audio", required=True,
             values={11: ("vff", "VFF (France)"), 12: ("multi", "MULTi")},
         )
         backend.catalog = core.Catalog(has_attribute_info=True)
-        backend.catalog.add(core.Category(1, "films", "Films", groups=[group]))
+        codec = core.AttributeGroup(
+            id=2, slug="codec-audio", name="Codec audio", required=True, values={21: ("aac", "AAC")},
+        )
+        backend.catalog.add(core.Category(1, "films", "Films", groups=[group, codec]))
         path = next(p for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
         # Le traitement automatique est réservé aux torrents d’un seul fichier.
         video = self.torrents / "Film.2023.mkv"
@@ -362,8 +488,10 @@ class BackendTests(unittest.TestCase):
             backend.order = [1]
             backend.prefs["ui_mode"] = "guide"
             self.assertIn("Langue audio", item.error)
-            backend._handle("tool_done", ("nfo", "NFO enregistré", True, str(video), ["VFF (France)"], [], {}))
-            self.assertEqual(item.extra["attributes"], [11])
+            report = "Audio 1 : fra · AAC · 5.1"
+            backend._handle("tool_done", ("nfo", "NFO enregistré", True, str(video), ["VFF (France)"], [], {}, report))
+            self.assertEqual(item.extra["attributes"], [11, 21])
+            self.assertEqual(item.technical_report, report)
             self.assertIsNone(item.error)
             self.assertTrue(next(event for event in events if event["type"] == "tool_done")["suggestions"][0]["applied"])
             self.assertFalse(backend.manual)

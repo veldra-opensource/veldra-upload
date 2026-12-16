@@ -73,6 +73,7 @@ publication.
 ## Sommaire
 
 0. [Démarrage rapide](#démarrage-rapide-première-publication)
+- [Démarrage rapide](#démarrage-rapide)
 1. [Télécharger](#1-télécharger)
 2. [Préparer le site et le jeton](#2-préparer-le-site-et-le-jeton)
 3. [Configurer](#3-configurer)
@@ -83,6 +84,63 @@ publication.
 8. [Depuis les sources](#8-depuis-les-sources)
 9. [Mises à jour](#9-mises-à-jour)
 10. [Publier une nouvelle version](#10-publier-une-nouvelle-version)
+
+---
+
+## Démarrage rapide
+
+1. Ouvrez Veldra Upload et connectez votre compte. L’accueil du **mode guidé**
+   indique l’état du site, vos droits de publication, l’accès au dossier
+   de données et la connexion au client BitTorrent.
+2. Choisissez un fichier ou un dossier sur ce PC ou sur la seedbox. Un
+   `.torrent` existant s’ouvre directement. Pour créer les torrents d’un
+   dossier de médias, cliquez sur **Créer les .torrent**. L’analyse suit
+   la création. Gardez les épisodes d’un pack dans un même sous-dossier.
+3. Vérifiez le nombre de torrents prêts, à compléter et ignorés. Dépliez
+   **Torrents ignorés** pour connaître la raison. Dans un lot mixte, décochez
+   le type de contenu à écarter. Pour une vidéo ambiguë, choisissez **Film ou
+   série ?**. Une langue ou une fiche renseignée pour un épisode peut être
+   réutilisée pour les autres épisodes de la même saison qui en ont besoin.
+4. Comparez le titre actuel et le titre proposé, puis choisissez celui à
+   publier. Le rapport technique NFO est facultatif. Une version comparable
+   repérée sur Veldra déclenche une alerte informative.
+5. Cliquez sur **Publier N torrents**. Les dépôts sont placés en attente.
+   Dans le bilan, cliquez sur **Envoyer au client BitTorrent**. Veldra
+   présélectionne le client configuré et vérifie les données avant de
+   démarrer le partage. Le bilan signale les torrents
+   pour lesquels le démarrage doit être vérifié dans le client.
+
+Le bouton **Mode expert** ouvre le bureau complet. Les commandes de
+simulation et d’envoi figurent dans [Ligne de commande](#ligne-de-commande).
+
+### Publier depuis un NAS
+
+Dans **Ouvrir et créer**, cliquez sur **Ouvrir un dossier NAS**. Choisissez
+**Dossier réseau** pour sélectionner un lecteur réseau ou saisir un chemin
+comme `\\MonNAS\Vidéos`. Choisissez **SFTP** pour vous connecter au serveur
+et parcourir ses dossiers.
+Dans **Connecter un client BitTorrent**, utilisez l’identifiant du client ou
+celui demandé par son serveur Web. Utilisez HTTPS pour un client distant.
+
+| Client | Adresse à configurer | Création sur le NAS |
+|---|---|---|
+| qBittorrent | Adresse de la WebUI, par exemple `https://nas.example/qbit` | **Options de création** permet de calculer le torrent via qBittorrent si la WebUI prend en charge la création. Le champ du chemin vu par qBittorrent sert pour un volume monté sous un autre nom dans Docker. |
+| ruTorrent | Adresse de l’interface, par exemple `https://nas.example/rutorrent` | **Options de création** permet de calculer le torrent via ruTorrent et de régler la taille des pièces. L’envoi utilise l’interface ruTorrent et le suivi de vérification utilise le plugin `httprpc`. |
+| Transmission | Adresse RPC complète, par exemple `https://nas.example/transmission/rpc` | Choisissez la création SFTP puis utilisez Transmission pour le partage. |
+
+Le client doit voir le **dossier parent des données**. Pour un torrent dont la
+racine est `Série.S01/`, indiquez le dossier contenant `Série.S01/`. Pour un
+torrent à fichier unique, indiquez le dossier contenant ce fichier. Si le
+chemin SFTP est `/volume1/partage/Films` et que le conteneur le voit sous
+`/downloads/Films`, choisissez **Envoyer au client BitTorrent**, désactivez
+la détection automatique et saisissez `/downloads/Films`. Vérifiez ensuite
+que le client a retrouvé toutes les données et que le tracker voit votre
+compte en partage.
+
+Références des interfaces distantes.
+[WebUI qBittorrent](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)) ·
+[RPC Transmission](https://github.com/transmission/transmission/blob/main/docs/rpc-spec.md) ·
+[HTTPRPC ruTorrent](https://github.com/Novik/ruTorrent/blob/master/plugins/httprpc/action.php)
 
 ---
 

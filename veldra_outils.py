@@ -434,8 +434,8 @@ def with_account_announces(raw: bytes, meta: "core.TorrentMeta", announces: list
 
 
 def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: str,
-                   announces: Optional[list[str]] = None) -> str:
-    """Ajoute un .torrent au client, à l'arrêt ; retourne un résumé lisible."""
+                   announces: Optional[list[str]] = None, *, start: bool = False) -> str:
+    """Ajoute un torrent et demande la vérification avant démarrage si souhaité."""
     meta = item.meta
     if meta is None:
         raise ValueError("torrent illisible")
@@ -450,9 +450,9 @@ def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: 
         raw = with_account_announces(raw, meta, announces)
     checked_profile = check_client_profile(profile)
     response = run_node(base, "send-client.mjs", {
-        "profile": checked_profile, "folder": folder,
+        "profile": checked_profile, "folder": folder, "start": start,
         "torrent": base64.b64encode(raw).decode("ascii"), "hash": meta.info_hash, "digest": hashlib.sha256(raw).hexdigest(),
-    }, timeout=3600 if checked_profile["type"] == "rutorrent" else 720)
+    }, timeout=3600 if start or checked_profile["type"] == "rutorrent" else 720)
     if response.get("error"):
         raise ValueError(str(response["error"]))
     status = "déjà présent" if response.get("duplicate") else "ajouté"
@@ -460,9 +460,9 @@ def send_to_client(base: Path, item: "core.PreviewItem", profile: dict, folder: 
     if verification == "started":
         status += ", vérifié et démarré"
     elif verification == "start_unconfirmed":
-        status += ", fichiers vérifiés, démarrage non confirmé : vérifiez ruTorrent"
+        status += ", fichiers vérifiés, démarrage à confirmer dans le client"
     elif verification == "timeout":
-        status += ", vérification toujours en cours après 55 minutes : vérifiez ruTorrent"
+        status += ", vérification toujours en cours après 55 minutes"
     elif verification:
         status += ", vérification à terminer dans le client"
     elif not response.get("duplicate"):

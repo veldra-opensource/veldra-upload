@@ -42,7 +42,6 @@ const ui = {
     logUnread: 0,
     pendingUpdate: null,
     bootDone: false,
-    connectTried: false,
 };
 
 function call(name, ...args) {
@@ -83,26 +82,14 @@ function start() {
     wireExplorer();
     wireTaskbar();
 
-    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const minBoot = reduce ? 300 : 2900;
     if (S.auto_connect && S.has_saved_token) {
-        ui.connectTried = true;
         setBootStatus(`Connexion à ${hostOf(S.site)}…`);
         call("connectSaved");
     } else {
         setBootStatus(S.first_run ? "Premier démarrage" : "Prêt");
     }
-    const finish = () => {
-        if (ui.bootDone) return;
-        if (ui.connectTried && !ui.connected && !ui.connectSettled && performance.now() < minBoot + 9000) {
-            setTimeout(finish, 150);
-            return;
-        }
-        endBoot();
-    };
-    setTimeout(finish, minBoot);
-    $("#boot").addEventListener("click", () => { if (performance.now() > 900) endBoot(); });
-    if (S.seedbox?.auto_connect && S.seedbox.has_password) send("seedboxConnectSaved");
+    requestAnimationFrame(endBoot);
+    if (S.seedbox?.auto_connect && S.seedbox.has_password) setTimeout(() => send("seedboxConnectSaved"), 250);
     if (S.check_updates) setTimeout(() => send("checkUpdate", false), 4000);
 }
 
@@ -112,9 +99,8 @@ function endBoot() {
     if (ui.bootDone) return;
     ui.bootDone = true;
     const boot = $("#boot");
-    boot.classList.add("is-leaving");
+    boot.remove();
     document.body.classList.remove("is-booting");
-    setTimeout(() => boot.remove(), 700);
     showScreen(ui.connected ? homeScreen() : "login");
     if (S.first_run) {
         setTimeout(() => toast("Veldra Upload s'ouvre en grande fenêtre. Voulez-vous qu'il démarre en plein écran la prochaine fois ?", "info", [
@@ -125,12 +111,20 @@ function endBoot() {
 }
 
 function showScreen(name) {
+    const enteringGuide = name === "guide" && ui.screen !== "guide";
     ui.screen = name;
     $("#login").hidden = name !== "login";
     $("#desk").hidden = name !== "desk";
     $("#guide").hidden = name !== "guide";
     $("#taskbar").hidden = name !== "desk";
     if (name === "guide") renderGuide();
+    if (enteringGuide) {
+        setTimeout(() => {
+            if (ui.screen !== "guide" || G.phase !== "open") return;
+            send("probeClient");
+            checkGuideFolder();
+        }, 250);
+    }
     document.body.classList.toggle("on-login", name === "login");
     document.body.classList.toggle("on-guide", name === "guide");
     $("#task-guide").hidden = !GUIDE_LIVRE || name !== "desk" || S.ui_mode !== "expert";
@@ -521,19 +515,26 @@ function closeSheet() {
 
 const nfoAudioSuggestions = new Map();
 
-async function editRow(id) {
+async function editRow(id, question = "") {
     const data = parse(await call("editor", id));
     if (data.error) { alertModal("Correction impossible", data.error); return; }
+    const guided = ui.screen === "guide";
     const state = { category: data.categories.find((c) => c.id === data.category_id)?.slug || "", chosen: new Set(data.chosen) };
     const catOptions = [`<option value="">Choisir une catégorie…</option>`]
         .concat(data.categories.map((c) => `<option value="${esc(c.slug)}"${c.slug === state.category ? " selected" : ""}>${esc(c.label)}</option>`)).join("");
     const m = modal({
         wide: true,
-        title: `Corriger « ${data.file} »`,
+        title: question || `Corriger « ${data.file} »`,
         body: `${data.connected ? "" : `<p class="notice notice--warn" style="margin:0">Connectez-vous pour voir les catégories et attributs réels du site.</p>`}
             <label class="field"><span class="field__label">Titre</span><input class="input" id="e-title" value="${esc(data.title)}"></label>
             <label class="field"><span class="field__label">Catégorie</span><select class="input" id="e-cat">${catOptions}</select></label>
             <div class="groups" id="e-groups"></div>
+            ${guided && S.tmdb_mode !== "off" ? `<details id="e-tmdb-details">
+                <summary>Choisir la fiche TMDB (facultatif)</summary>
+                <label class="field"><span class="field__label">Identifiant numérique de la fiche TMDB</span>
+                    <input class="input" id="e-tmdb" inputmode="numeric" value="${esc(data.tmdb_id || "")}">
+                </label></details>` : ""}
+            ${guided && data.season ? '<label class="check"><input type="checkbox" id="e-share-season"><span>Réutiliser la fiche et la langue choisies pour les épisodes de cette saison qui en ont besoin</span></label>' : ""}
             <label class="field"><span class="field__label">Description (laissez-la telle quelle pour garder l'automatique)</span><textarea class="input" id="e-desc">${esc(data.description)}</textarea></label>
             <label class="check"><input type="checkbox" id="e-rule"><span>Appliquer ces attributs à l'avenir aux titres contenant :</span></label>
             <input class="input" id="e-rule-text" placeholder="ex. MULTi.1080p" disabled>
@@ -544,21 +545,15 @@ async function editRow(id) {
             ["Enregistrer", async () => {
                 const tokens = [];
                 const cat = data.categories.find((c) => c.slug === $("#e-cat", m).value);
-                const missing = cat?.groups.find((group) => group.required && !group.values.some((value) => state.chosen.has(value.id)));
-                if (ui.screen === "guide" && missing) {
-                    const box = $("#e-error", m);
-                    box.textContent = `Renseignez « ${missing.label} » avant d’enregistrer.`;
-                    box.hidden = false;
-                    box.scrollIntoView({ block: "nearest" });
-                    return false;
-                }
                 for (const group of cat?.groups || []) for (const v of group.values) if (state.chosen.has(v.id)) tokens.push(`${group.slug}:${v.slug}`);
                 const payload = {
                     title: $("#e-title").value, category: $("#e-cat").value, tokens,
                     description: $("#e-desc").value, rule: $("#e-rule").checked ? $("#e-rule-text").value : "",
+                    tmdb_id: ["series", "films"].includes(cat?.slug) ? $("#e-tmdb", m)?.value : undefined,
+                    share_season: $("#e-share-season", m)?.checked,
                 };
                 const error = await call("applyEdit", id, JSON.stringify(payload));
-                if (error) { const box = $("#e-error"); box.textContent = error; box.hidden = false; return false; }
+                if (error) { const box = $("#e-error", m); box.textContent = error; box.hidden = false; return false; }
                 toast("Correction enregistrée.", "ok");
                 return true;
             }, "primary"],
@@ -586,7 +581,7 @@ async function editRow(id) {
                 ? `<p>Audio de « ${esc(suggestion.episode)} » · <strong>${esc(suggestion.audio)}</strong></p>
                    ${value && !state.chosen.has(value.id) ? '<button type="button" class="btn btn--ghost btn--sm">Utiliser pour ce torrent</button>' : ""}`
                 : `${existing?.episode ? '<p>Un NFO existe déjà. Il ne permet pas de proposer une langue avec certitude.</p>' : ''}
-                   <button type="button" class="btn btn--ghost btn--sm">Analyser un épisode avec FFmpeg</button>`;
+                   <button type="button" class="btn btn--ghost btn--sm">Créer un rapport NFO (facultatif)</button>`;
             host.children[groupIndex].append(notice);
             const button = $("button", notice);
             if (button) button.onclick = () => {
@@ -659,6 +654,97 @@ async function editRow(id) {
     $("#e-cat", m).addEventListener("change", renderGroups);
     $("#e-rule", m).addEventListener("change", () => { $("#e-rule-text", m).disabled = !$("#e-rule", m).checked; });
     renderGroups();
+    if (question === "Choisir la langue audio") {
+        $("#e-groups .group__label", m)?.parentElement.scrollIntoView({ block: "nearest" });
+        const category = data.categories.find((entry) => entry.slug === state.category);
+        const index = category?.groups.findIndex(audioGroup);
+        $("#e-groups", m).children[index]?.querySelector("button")?.focus();
+    }
+}
+
+function tmdbIdentifier(value, type) {
+    const text = value.trim();
+    if (/^[1-9][0-9]{0,9}$/.test(text)) return text;
+    const match = /^https:\/\/(?:www\.)?themoviedb\.org\/(movie|tv)\/([1-9][0-9]{0,9})(?=$|[-/?#])/i.exec(text);
+    return match?.[1].toLowerCase() === type ? match[2] : "";
+}
+
+async function chooseGuideTmdb(id) {
+    const data = parse(await call("editor", id));
+    const category = data.categories?.find((entry) => entry.id === data.category_id);
+    if (!category || !["films", "series"].includes(category.slug)) {
+        return alertModal("Fiche TMDB indisponible", data.error || "Choisissez d’abord la catégorie Films ou Séries.");
+    }
+    const type = category.slug === "series" ? "tv" : "movie";
+    const panel = modal({
+        title: "Choisir la fiche TMDB",
+        body: `<p>${esc(data.file)}</p>
+            <label class="field"><span class="field__label">Titre à rechercher</span>
+                <input class="input" id="tmdb-query" value="${esc(data.tmdb_query || data.title || "")}">
+            </label>
+            <button type="button" class="btn btn--ghost" id="tmdb-search">Rechercher sur TMDB</button>
+            <p id="tmdb-search-status" role="status"></p><div id="tmdb-search-results"></div>
+            <label class="field"><span class="field__label">Lien ou identifiant TMDB</span>
+                <input class="input" id="tmdb-reference" value="${esc(data.tmdb_id || "")}">
+            </label><p class="form-error" id="tmdb-reference-error" hidden></p>`,
+        actions: [["Annuler"], ["Enregistrer la fiche", async () => {
+            const input = $("#tmdb-reference", panel);
+            const error = $("#tmdb-reference-error", panel);
+            const tmdbId = tmdbIdentifier(input.value, type);
+            if (!tmdbId) {
+                error.textContent = category.slug === "series" ? "Saisis le lien d’une série TMDB ou son identifiant."
+                    : "Saisis le lien d’un film TMDB ou son identifiant.";
+                error.hidden = false;
+                input.focus();
+                return false;
+            }
+            const chosen = new Set(data.chosen);
+            const tokens = category.groups.flatMap((group) => group.values
+                .filter((value) => chosen.has(value.id)).map((value) => `${group.slug}:${value.slug}`));
+            const button = $(".btn--primary", panel);
+            button.disabled = true;
+            const message = await call("applyEdit", id, JSON.stringify({category: category.slug, tokens, tmdb_id: tmdbId}));
+            if (!message) return true;
+            button.disabled = false;
+            error.textContent = message;
+            error.hidden = false;
+            return false;
+        }, "primary"]],
+    });
+    const query = $("#tmdb-query", panel);
+    const searchButton = $("#tmdb-search", panel);
+    const status = $("#tmdb-search-status", panel);
+    const results = $("#tmdb-search-results", panel);
+    const search = async () => {
+        if (searchButton.disabled || !query.value.trim()) return;
+        searchButton.disabled = true;
+        status.textContent = "Recherche en cours…";
+        results.replaceChildren();
+        const requestId = ++nextDirectoryRequest;
+        const response = await new Promise((resolve) => {
+            pendingContents.set(requestId, resolve);
+            send("searchGuideTmdb", requestId, id, query.value);
+        });
+        if (!panel.isConnected) return;
+        searchButton.disabled = false;
+        status.textContent = response.error || (response.results?.length ? "Choisis la bonne fiche." : "Aucune fiche trouvée.");
+        for (const match of response.results || []) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "btn btn--ghost";
+            button.textContent = [match.title, match.year, match.original !== match.title ? match.original : ""].filter(Boolean).join(" · ");
+            button.onclick = () => {
+                $("#tmdb-reference", panel).value = String(match.id);
+                status.textContent = `Fiche sélectionnée · ${button.textContent}`;
+            };
+            results.append(button);
+        }
+    };
+    searchButton.onclick = search;
+    query.onkeydown = (event) => {
+        if (event.key === "Enter") { event.preventDefault(); search(); }
+    };
+    search();
 }
 
 /* ------------------------------------------------------------- Publication */
@@ -678,6 +764,50 @@ function existingVersionsHtml(versions, duplicate = false) {
     </section>`;
 }
 
+const requestFulfilment = "La demande sera remplie et la prime versée quand votre torrent sera mis en ligne par le staff.";
+
+async function loadPublicationRequests() {
+    const data = parse(await call("publicationRequests"));
+    return Array.isArray(data) ? data : [];
+}
+
+function requestSelect(id, requests, item = {}, selected = undefined) {
+    if (!requests.length) return "";
+    const value = requestChoice(item, requests, selected);
+    return `<label class="field"><span class="field__label">Répondre à une demande</span>
+        <select class="input" id="${id}"><option value="0">Aucune</option>
+        ${requests.map((entry) => `<option value="${entry.id}"${entry.id === value ? " selected" : ""}>${esc([
+            entry.title + (entry.year ? ` (${entry.year})` : ""), entry.resolution,
+            `prime ${entry.bounty || 0} pts`,
+        ].filter(Boolean).join(" · "))}</option>`).join("")}</select></label>`;
+}
+
+function requestChoice(item, requests, selected) {
+    if (selected !== undefined) return selected;
+    const match = item.tmdb_id && requests.find((entry) =>
+        String(entry.tmdb_id) === String(item.tmdb_id) && entry.tmdb_type === item.tmdb_type);
+    return match?.id ?? 0;
+}
+
+async function offerRequestRetry(closed) {
+    const item = closed[0];
+    if (!item) return;
+    const requests = (await loadPublicationRequests()).filter((entry) => entry.id !== item.request_id);
+    const dialog = modal({
+        title: "La demande choisie n’est plus ouverte",
+        body: `<p>${esc(item.file)}. La saisie du dépôt a été conservée.</p>${requestSelect("retry-request", requests)}`,
+        actions: [["Fermer"], [requests.length ? "Renvoyer avec ce choix" : "Renvoyer sans demande", async () => {
+            const button = $(".btn--primary", dialog);
+            button.disabled = true;
+            const error = await call("retryPublicationRequest", item.id, Number($("#retry-request", dialog)?.value || 0));
+            if (!error) return true;
+            button.disabled = false;
+            alertModal("Publication impossible", error);
+            return false;
+        }, "primary"]],
+    });
+}
+
 async function publish() {
     const p = parse(await call("publishPrepare"));
     if (p.error && ui.screen === "guide") return guideError("Publication impossible", p.error);
@@ -692,13 +822,14 @@ async function publish() {
     }
     const facts = [
         ui.screen === "guide"
-            ? "Le dépôt restera en attente et hors du catalogue tant que le tracker ne voit pas votre compte en seed et que le staff ne l’a pas validé."
+            ? "Le dépôt attend la confirmation du seed. Selon les droits du compte, Veldra le met en ligne automatiquement ou le transmet au staff."
             : "Si une validation est requise, Veldra attend de voir votre client partager le torrent.",
         p.already ? `${p.already} fichier(s) déjà publié(s) seront ignorés.` : "",
         p.blocked ? `${p.blocked} fichier(s) à corriger ne seront pas envoyés.` : "",
         p.tmdb_site ? `Fiches TMDB cherchées par le site : un peu plus long.` : "",
         `Durée estimée : ${p.minutes || "moins d'une"} minute(s).`,
     ].filter(Boolean);
+    const requests = await loadPublicationRequests();
     const m = modal({
         wide: true,
         title: `Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""} ?`,
@@ -713,6 +844,8 @@ async function publish() {
             ${p.drafts.map((draft) => `
                 <div class="field">
                     ${existingVersionsHtml(draft.existing_versions, draft.possible_duplicate)}
+                    ${draft.category ? `<span class="field__help">Catégorie · ${esc(draft.category)}</span>` : ""}
+                    ${requestSelect(`publish-request-${draft.id}`, requests, draft)}
                     <label class="field__label" for="publish-title-${draft.id}">Titre sur Veldra · ${esc(draft.file)}</label>
                     <div class="inline-pick">
                         <input class="input" id="publish-title-${draft.id}" data-title-id="${draft.id}" value="${esc(ui.screen === "guide" ? draft.original_title ?? draft.title : draft.title)}" maxlength="255" spellcheck="false">
@@ -742,6 +875,7 @@ async function publish() {
                     description_note: $(`#publish-note-${id}`, m)?.value,
                     force_pending: ui.screen === "guide" || Boolean($("#publish-pending", m)?.checked),
                     generated_report: m._generatedReports?.[id] || "",
+                    request_id: Number($(`#publish-request-${id}`, m)?.value || 0),
                 }];
             }));
             const error = await call("publishStart", JSON.stringify(drafts));
@@ -1022,13 +1156,15 @@ function refreshSeedbox(state) {
     if (ui.screen === "guide") renderGuide();
 }
 
-function seedboxModal() {
-    const sb = S.seedbox || {};
+function seedboxModal(onConnected, nas = false) {
+    if (typeof onConnected !== "function") onConnected = null;
+    const sb = nas ? {} : (S.seedbox || {});
     const m = modal({
-        title: "Connecter une seedbox",
-        body: `<p style="margin-top:0">Accès SFTP (SSH) de votre seedbox : vous pourrez parcourir ses dossiers dans l'explorateur, y analyser des .torrent, vérifier le seed et créer des .torrent sans rien télécharger.</p>
+        title: nas ? "Connexion SFTP au NAS" : "Connecter une seedbox",
+        body: `<p style="margin-top:0">Renseignez l’accès SFTP (SSH) ${nas ? "de votre NAS" : "de votre seedbox"} pour parcourir ses dossiers et y créer des .torrent.</p>
+        ${nas && S.seedbox?.connected ? "<p>Pour parcourir le serveur déjà connecté, cliquez sur « Utiliser la connexion actuelle ».</p>" : ""}
         <div class="grid2" style="grid-template-columns:1fr 110px">
-            <label class="field"><span class="field__label">Serveur</span><input class="input" id="s-host" value="${esc(sb.host || "")}" placeholder="seedbox.exemple.com" spellcheck="false"></label>
+            <label class="field"><span class="field__label">Serveur</span><input class="input" id="s-host" value="${esc(sb.host || "")}" placeholder="${nas ? "nas.exemple.local" : "seedbox.exemple.com"}" spellcheck="false"></label>
             <label class="field"><span class="field__label">Port</span><input class="input" id="s-port" type="number" min="1" max="65535" value="${Number(sb.port) || 22}"></label>
         </div>
         <div class="grid2">
@@ -1036,17 +1172,19 @@ function seedboxModal() {
             <label class="field"><span class="field__label">Mot de passe</span><input class="input" id="s-pass" type="password" placeholder="${sb.has_password ? "Mot de passe mémorisé" : ""}"></label>
         </div>
         <label class="field"><span class="field__label">Empreinte du serveur (SHA256)</span><input class="input mono" id="s-fp" value="${esc(sb.fingerprint || "")}" placeholder="Remplie à la première connexion, après votre confirmation" spellcheck="false">
-            <span class="field__help">Elle garantit que vous parlez bien à votre seedbox. Comparez-la avec celle donnée par votre hébergeur.</span></label>
+            <span class="field__help">${nas ? "Comparez cette empreinte avec celle de votre serveur SFTP." : "Elle garantit que vous parlez bien à votre seedbox. Comparez-la avec celle donnée par votre hébergeur."}</span></label>
         <label class="check"><input type="checkbox" id="s-remember"${sb.remember ? " checked" : ""}><span>Mémoriser cette connexion <em>${esc(S.storage)}</em></span></label>
-        <label class="check"><input type="checkbox" id="s-auto"${sb.auto_connect ? " checked" : ""}${sb.remember ? "" : " disabled"}><span>Connecter la Seedbox au démarrage</span></label>
+        <label class="check"><input type="checkbox" id="s-auto"${sb.auto_connect ? " checked" : ""}${sb.remember ? "" : " disabled"}><span>${nas ? "Ouvrir cette connexion SFTP au démarrage" : "Connecter la Seedbox au démarrage"}</span></label>
         <p class="form-error" id="s-error" hidden></p>`,
         actions: [
             ...(sb.host ? [["Oublier", () => { send("seedboxForget"); }, "ghost left"]] : []),
+            ...(nas && S.seedbox?.connected ? [["Utiliser la connexion actuelle", onConnected]] : []),
             ["Annuler"],
             ["Se connecter", () => { connect(); return false; }, "primary"],
         ],
     });
     m.dataset.kind = "seedbox";
+    m._onConnected = onConnected;
     $("#s-remember", m).addEventListener("change", (event) => {
         $("#s-auto", m).disabled = !event.target.checked;
     });
@@ -1083,8 +1221,9 @@ function seedboxEvent(e) {
     } else if (e.state === "connected") {
         closeModal(m);
         refreshSeedbox(e.seedbox);
-        toast(`Seedbox connectée : ${e.seedbox.label}.`, "ok");
-        if (!e.automatic || isRemote(ui.explorer.path)) openDir(e.seedbox.home);
+        toast(`${m?._onConnected ? "Connexion SFTP établie" : "Seedbox connectée"} : ${e.seedbox.label}.`, "ok");
+        if (m?._onConnected && !e.automatic) m._onConnected();
+        else if (!e.automatic || isRemote(ui.explorer.path)) openDir(e.seedbox.home);
     } else if (e.state === "disconnected" || e.state === "forgotten") {
         refreshSeedbox(e.seedbox);
         if (isRemote(ui.explorer.path)) openDir(S.explorer_local || "");
@@ -1163,7 +1302,7 @@ function pickRemote(title, start, files = false) {
     });
 }
 
-function clientModal(onlyId, typeImpose, submittedIds) {
+function clientModal(onlyId, typeImpose, submittedIds, configureOnly = false, beforePublish = false) {
     if (ui.status.tool || ui.status.scanning || ui.status.publishing) { toast("Une opération est en cours : attendez sa fin.", "warn"); return; }
     const rows = submittedIds ? submittedIds.map((id) => ui.rows.get(id)).filter(Boolean) : [...ui.rows.values()];
     const ready = rows.filter((r) => r.status === "ok" || r.status === "sent").map((r) => r.id);
@@ -1171,7 +1310,7 @@ function clientModal(onlyId, typeImpose, submittedIds) {
     const selected = submittedIds ? null : onlyId ?? ui.selected;
     // Sans dossier analyse, la fenetre sert encore a memoriser la connexion :
     // creer un .torrent sur la seedbox l'exige avant tout envoi.
-    const setup = !readable.length;
+    const setup = configureOnly || !readable.length;
     const c = S.client || {};
     // Le type choisi ici doit être celui que l'on s'apprête à utiliser : une
     // adresse ruTorrent mémorisée sous « qBittorrent » n'est jamais retrouvée,
@@ -1181,10 +1320,12 @@ function clientModal(onlyId, typeImpose, submittedIds) {
     const data = S.data_dir || "";
     const m = modal({
         wide: true,
-        title: setup ? "Connexion au client BitTorrent" : "Envoyer au client BitTorrent",
+        title: setup ? "Connexion au client BitTorrent" : beforePublish ? "Préparer le partage avant publication" : "Envoyer au client BitTorrent",
         body: `<p style="margin-top:0">${setup
             ? "Mémorisez ici l'accès à votre client (sur ce PC ou sur la seedbox). Il servira à envoyer les .torrent, et à les faire calculer par la seedbox."
-            : "Les .torrent sont ajoutés <strong>à l'arrêt</strong> dans votre client (sur ce PC ou sur la seedbox), pointés sur le dossier des données : il ne reste qu'à vérifier puis démarrer."}</p>
+            : submittedIds ? "Veldra ajoute les torrents au client, vérifie les données et démarre le partage lorsque les fichiers sont complets."
+                : "Les .torrent sont ajoutés <strong>à l'arrêt</strong> dans votre client (sur ce PC ou sur la seedbox), pointés sur le dossier des données : il ne reste qu'à vérifier puis démarrer."}</p>
+        ${beforePublish ? "<p>Après la vérification des fichiers, revenez à cet écran et cliquez sur <strong>Publier</strong>. Le tracker pourra reconnaître le torrent dès que le dépôt sera enregistré.</p>" : ""}
         <div class="segmented" id="k-scope"${setup || submittedIds ? " hidden" : ""}>
             ${selected != null && ui.rows.get(selected)?.editable ? `<button type="button" data-s="one">Ligne sélectionnée</button>` : ""}
             <button type="button" data-s="ready">Les ${ready.length} prêt(s)</button>
@@ -1229,8 +1370,9 @@ function clientModal(onlyId, typeImpose, submittedIds) {
         ],
     });
     m.dataset.kind = "client";
+    m.dataset.beforePublish = String(beforePublish);
     if (setup) { $("#k-remember", m).closest("label").hidden = true; }
-    let scope = selected != null && onlyId != null ? "one" : "ready";
+    let scope = submittedIds ? "all" : selected != null && onlyId != null ? "one" : "ready";
     const syncFolder = () => {
         const automatic = $("#k-auto", m).checked;
         const field = $("#k-folder", m);
@@ -1333,19 +1475,26 @@ function nfoModal({ source = "" }) {
 function toolEvent(e) {
     const m = $$("#modal-host .modal").find((x) => x.dataset.kind === e.tool);
     if (e.type === "tool_started") {
+        if (e.tool === "client" && m?.dataset.beforePublish === "true") G.preparingClient = true;
         if (m) { const p = $(`#${e.tool === "client" ? "k" : "n"}-progress`, m); if (p) p.hidden = false; $(".btn--primary", m).disabled = true; }
     } else if (e.type === "tool_progress") {
         if (m && e.tool === "client") { $("#k-bar", m).style.width = `${(100 * (e.index - 1)) / e.total}%`; $("#k-text", m).textContent = `${e.index} / ${e.total} : ${e.name}`; }
     } else if (e.type === "tool_done") {
+        const prepared = m?.dataset.beforePublish === "true" || (e.tool === "client" && G.preparingClient);
         closeModal(m);
+        if (e.tool === "client" && prepared) {
+            G.preparingClient = false;
+            G.preseedResult = e.message;
+            if (ui.screen === "guide" && G.phase === "report") renderGuide();
+        }
         if (e.tool === "client" && ui.screen === "guide" && G.phase === "done") {
             G.clientResult = e.message;
+            G.clientNeedsAttention = !e.ok;
             renderGuide();
         }
         for (const suggestion of e.suggestions || []) nfoAudioSuggestions.set(suggestion.id, suggestion);
         const editor = $("#modal-host [data-edit-row]");
         if (editor) editor.dispatchEvent(new Event("nfo-audio"));
-        else if (ui.screen === "guide" && e.suggestions?.length === 1 && !e.suggestions[0].applied) editRow(e.suggestions[0].id);
         toast(e.message, e.ok ? "ok" : "warn", e.ok ? [] : [["Voir le journal", () => toggleJournal(true)]], 8000);
         if (e.tool === "nfo" && ui.explorer.path) openDir(ui.explorer.path, false);
     }
@@ -2008,6 +2157,7 @@ function closeModal(el) {
     ui.modalDepth = Math.max(0, ui.modalDepth - 1);
     if (!ui.modalDepth) $("#scrim").hidden = true;
     syncSite();
+    if (ui.screen === "guide" && el.dataset.editRow) offerGuideClientPreparation();
 }
 
 function topModal() { const all = $$("#modal-host .modal"); return all[all.length - 1]; }
@@ -2030,6 +2180,10 @@ function toast(message, level = "info", buttons = [], timeout = 5200) {
 /* ------------------------------------------------------------------ Événements */
 
 function onEvent(e) {
+    if (e.type === "publish_done") {
+        if (e.fulfilled_request && ui.screen !== "guide") toast(requestFulfilment);
+        if (e.closed_requests?.length) offerRequestRetry(e.closed_requests);
+    }
     // Le mode guidé suit les mêmes événements que le bureau ; il en traite
     // quelques-uns à sa façon et laisse passer tous les autres.
     if (e.type === "scan_started") nfoAudioSuggestions.clear();
@@ -2080,7 +2234,6 @@ function onEvent(e) {
         break;
     case "connected":
         ui.connected = true;
-        ui.connectSettled = true;
         ui.username = e.username;
         ui.role = e.role;
         ui.site = e.site;
@@ -2100,7 +2253,6 @@ function onEvent(e) {
         if (e.blocked) toast(e.blocked, "warn", [], 9000);
         break;
     case "connect_failed":
-        ui.connectSettled = true;
         $("#token-submit").disabled = false;
         $("#token-submit").textContent = "Se connecter";
         if (ui.autoState !== "idle") { ui.autoState = "error"; ui.autoMessage = e.message; renderAuto(); }
@@ -2277,9 +2429,17 @@ function onEvent(e) {
         if (resolve) { pendingContents.delete(e.request_id); resolve(e.data); }
         break;
     }
-    case "seedbox": seedboxEvent(e); break;
+    case "seedbox":
+        seedboxEvent(e);
+        if (e.state === "connected" && ui.screen === "guide") checkGuideFolder();
+        break;
+    case "client_health":
+        G.clientHealth = e.state;
+        if (ui.screen === "guide" && G.phase === "open") renderGuide();
+        break;
     case "client_state": {
         S.client = e.client;
+        if (ui.screen === "guide" && !e.quiet) send("probeClient");
         if (!S.client.type) { toast("Connexion au client oubliée.", "ok"); break; }
 
         // Les fenêtres ouvertes se remettent à jour : le bouton « Connecter le
@@ -2318,14 +2478,10 @@ function onEvent(e) {
 
 
 /* ------------------------------------------------------------- Mode guidé
-   Un dossier, trois étapes, une question à la fois.
+   Le guide réutilise le moteur d'analyse, de création et de publication du bureau. */
 
-   Rien n'est réécrit ici : l'écran guidé appelle exactement les mêmes
-   fonctions que le bureau — `startScan`, `createModal`, `editRow`,
-   `publish` — et n'en change que la mise en scène. Le bureau reste
-   accessible à tout moment par le mode expert, sans rien perdre. */
-
-const G = { phase: "open", busy: "", progress: 0, label: "", summary: null, offerClient: false, createdScan: "" };
+const G = { phase: "open", busy: "", progress: 0, label: "", summary: null, createdScan: "",
+    source: "", createOptions: null, titles: new Map(), excluded: new Set(), submitting: false };
 
 /** Accord simple : « 1 fichier analysé », « 3 fichiers analysés ». */
 function plural(n, one, many) { return `${n} ${n > 1 ? many : one}`; }
@@ -2339,16 +2495,31 @@ function enterGuide(reset = true) {
 }
 
 function guideCounts() {
-    const counts = { ready: 0, fix: 0, sent: 0, total: ui.order.length };
+    const counts = { ready: 0, fix: 0, sent: 0, ignored: 0, already: 0, total: ui.order.length };
     for (const id of ui.order) {
-        const bucket = rowBucket(ui.rows.get(id));
+        const bucket = guideBucket(ui.rows.get(id));
         counts[bucket === "done" ? "sent" : bucket] += 1;
     }
     return counts;
 }
 
 function guideQuestions() {
-    return ui.order.map((id) => ui.rows.get(id)).filter((row) => rowBucket(row) === "fix");
+    return ui.order.map((id) => ui.rows.get(id)).filter((row) => guideBucket(row) === "fix" && row.category_error);
+}
+
+function guideBucket(row) {
+    if (row.status === "sent") return "done";
+    if (ui.status.already?.includes(row.id)) return "already";
+    if (!row.editable || G.excluded.has(row.id)) return "ignored";
+    return rowBucket(row);
+}
+
+function guideQuestion(row) {
+    if (row.missing_audio) return "Choisir la langue audio";
+    if (row.missing_technical?.length === 1) return `Renseigner « ${row.missing_technical[0]} »`;
+    if (!row.category && row.video) return "Film ou série ?";
+    if (!row.category) return "Choisir la catégorie";
+    return row.category_error ? "Compléter les attributs obligatoires" : "Vérifier le blocage";
 }
 
 /** Événements traités à part en mode guidé. true = ne pas laisser passer. */
@@ -2366,6 +2537,13 @@ function guideEvent(e) {
         return true;
     case "scan_started":
         ui.rows.clear(); ui.order = [];
+        ui.status.already = [];
+        G.sourceIsFile = false;
+        G.titles.clear(); G.excluded.clear();
+        G.requestChoices = new Map();
+        G.requests = [];
+        G.preseedResult = "";
+        G.offeredPreparation = false;
         setFolder(e.folder);
         S.data_dir = e.data_dir;
         ui.scanFolder = e.folder;
@@ -2397,22 +2575,39 @@ function guideEvent(e) {
         }
         // Aucun .torrent : le dossier contient sans doute les médias eux-mêmes.
         // On propose de les créer plutôt que d'annoncer un échec.
-        G.phase = (!e.cancelled && e.total === 0 && ui.scanFolder) ? "create" : "report";
+        G.source = !e.cancelled && e.total === 0 ? ui.scanFolder : "";
+        G.phase = G.source ? "create" : "report";
         renderGuide();
-        if (!e.cancelled && G.phase === "report"
-                && guideQuestions().some((row) => row.warning?.includes("Langue audio") && !row.existing_nfo?.episode)) {
-            const prompt = modal({
-                title: "Créer un NFO pour vérifier la langue audio ?",
-                body: "<p>Choisissez une vidéo sur ce PC ou sur la seedbox. FFmpeg lit ses pistes et enregistre un rapport technique.</p>",
-                actions: [["Continuer sans NFO"], ["Créer un NFO", () => {
-                    closeModal(prompt);
-                    guideNfo();
-                    return false;
-                }, "primary"]],
+        if (G.phase === "report" && ui.connected) {
+            const selection = G.requestChoices;
+            loadPublicationRequests().then((requests) => {
+                if (G.requestChoices !== selection) return;
+                G.requests = requests;
+                if (ui.screen === "guide" && G.phase === "report" && requests.length) renderGuide();
             });
         }
         return true;
+    case "create_needs_confirm":
+        if (!G.createOptions) return false;
+        G.phase = "create"; G.busy = "";
+        renderGuide();
+        modal({
+            title: "Créer un torrent sans adresse d’annonce ?",
+            body: "<p>Connectez-vous à Veldra pour utiliser l’adresse d’annonce de votre compte.</p>",
+            actions: [["Annuler"], ["Créer sans adresse d’annonce", () =>
+                startGuideCreate({ ...G.createOptions, without_announce: true }), "primary"]],
+        });
+        return true;
+    case "create_progress":
+        if (G.busy !== "create") return false;
+        G.progress = e.percent;
+        G.label = `${e.index}/${e.count} · ${e.name} · ${e.text}`;
+        guideProgress();
+        return true;
     case "create_done": {
+        const expected = G.expectedTorrent;
+        G.expectedTorrent = "";
+        G.createOptions = null;
         // La fermeture de la fenêtre vit dans la branche générale, que le mode
         // guidé n'atteint jamais : sans cela l'écran suivant s'affiche
         // derrière, et il faut fermer à la main pour le découvrir.
@@ -2428,6 +2623,11 @@ function guideEvent(e) {
             return true;
         }
         if (e.errors && e.errors.length) alertModal("Certains .torrent n'ont pas été créés", e.errors.join("\n"));
+        if (e.made && expected && (e.files?.length !== 1 || e.files[0] !== expected)) {
+            guideError("Le torrent créé ne correspond pas au fichier choisi",
+                `Attendu : ${expected}\nReçu : ${(e.files || []).join(", ")}`);
+            return true;
+        }
         if (e.made) {
             G.createdScan = e.output;
             G.phase = "work";
@@ -2435,20 +2635,20 @@ function guideEvent(e) {
             G.progress = 0;
             G.label = "Ouverture du torrent créé…";
             renderGuide();
-            if (!e.auto_scan && !startScan(e.output, { data_dir: e.data_parent || e.output, created_files: e.files || [], recursive: false })) {
+            if (!e.auto_scan && !startScan(e.output, { data_dir: e.data_parent || e.output, created_files: e.files || [], recursive: false, limit: 0 })) {
                 G.createdScan = "";
                 guideError("Torrent créé, analyse indisponible",
                     `Le torrent est dans ${displayPath(e.output)}. Ouvrez-le pour reprendre la préparation.`);
             }
         } else {
-            G.phase = "open";
+            G.phase = G.source ? "create" : "open";
+            G.busy = "";
             renderGuide();
         }
 
         return true;
     }
     case "publish_started":
-        G.offerClient = false;
         G.summary = null;
         G.clientResult = "";
         G.phase = "work"; G.busy = "publish"; G.progress = 2; G.label = `0 sur ${e.total}`;
@@ -2464,27 +2664,22 @@ function guideEvent(e) {
         if (G.phase !== "error") G.phase = "done";
         G.busy = "";
         G.summary = e;
-        G.offerClient = G.phase === "done" && Boolean(e.submitted_ids?.length);
         renderGuide();
         return true;
-    case "status":
+    case "status": {
         // Laissé passer : le bureau tient ses propres boutons à jour, pour
         // qu'un passage en mode expert ne trouve pas un écran figé.
+        const changedAlready = (ui.status.already || []).join(",") !== (e.already || []).join(",");
         ui.status = e;
-        if (G.phase === "done" && G.offerClient && !e.publishing && !e.scanning && !e.tool) {
-            G.offerClient = false;
-            const prompt = modal({
-                title: "Envoyer au client BitTorrent ?",
-                body: "<p>Veldra peut recevoir le torrent avant le seed. Une publication en attente sera validée quand le tracker verra votre compte la partager.</p><p>Ajoutez le torrent au client Windows ou seedbox, vérifiez les données dans leur dossier parent, puis démarrez le partage si le client est encore à l’arrêt.</p>",
-                actions: [["Terminer sans envoyer"], ["Choisir le client et envoyer", () => {
-                    closeModal(prompt);
-                    guideSendToClient();
-                    return false;
-                }, "primary"]],
-            });
+        if (G.phase === "report") {
+            if (changedAlready) renderGuide();
+            else { guideFoot(); guideWire(); }
+            offerGuideClientPreparation();
+        } else if (G.phase === "done" || G.phase === "open") {
+            renderGuide();
         }
-        if (G.phase === "report") { guideFoot(); guideWire(); }
         return false;
+    }
     default:
         return false;
     }
@@ -2523,19 +2718,32 @@ function guideSteps() {
     const steps = $("#g-steps");
     if (!steps) return;
     const at = G.phase === "open" || G.phase === "create" ? 0 : G.phase === "done" ? 2 : 1;
-    const labels = ["Ouvrir", "Répondre", "Publier"];
+    const labels = ["Ouvrir et créer", "Préparer", "Publier"];
     steps.innerHTML = labels.map((label, i) =>
         `${i ? `<li class="guide__bar" aria-hidden="true"></li>` : ""}<li class="guide__step${i === at ? " is-on" : i < at ? " is-done" : ""}">${i + 1} · ${label}</li>`).join("");
 }
 
+async function checkGuideFolder() {
+    const folder = S.data_dir || S.folder;
+    if (!folder) G.folderHealth = "À choisir";
+    else if (isRemote(folder) && !S.seedbox?.connected) G.folderHealth = "Seedbox à connecter";
+    else {
+        G.folderHealth = "Vérification en cours";
+        const result = await listDirectory(folder);
+        if (folder !== (S.data_dir || S.folder)) return;
+        G.folderHealth = result.error ? "Dossier inaccessible" : "Dossier accessible";
+    }
+    if (ui.screen === "guide" && G.phase === "open") renderGuide();
+}
+
 function guideOpenHtml() {
-    const faits = [
-        ["Lit chaque vidéo", "codec, langues, résolution"],
-        ["Renomme aux normes", "convention Veldra"],
-        ["Crée les .torrent", ""],
-        ["Trouve la fiche et l'affiche", ""],
-        ["Choisit la catégorie", ""],
-        ["Prépare la mise en seed", "avec un client BitTorrent configuré"],
+    const clientHealth = { absent: "À configurer", checking: "Vérification en cours", connected: "Connexion vérifiée",
+        unavailable: "Connexion à vérifier" };
+    const health = [
+        ["Site Veldra", ui.connected ? hostOf(ui.site) + " · connecté" : "À connecter"],
+        ["Droits de publication", ui.connected ? ui.blocked || "Publication autorisée" : "À vérifier à la connexion"],
+        ["Client BitTorrent", clientHealth[G.clientHealth] || "À vérifier"],
+        ["Dossier de données", G.folderHealth || "À choisir"],
     ];
     return `<div>
             <h1 class="guide__title">Ouvrez un fichier ou un dossier.</h1>
@@ -2548,6 +2756,7 @@ function guideOpenHtml() {
         </button>
         <div class="guide__row">
             <button type="button" class="btn btn--ghost" id="g-file">Fichier sur ce PC…</button>
+            <button type="button" class="btn btn--ghost" id="g-nas">${icon("server")}Ouvrir un dossier NAS</button>
             ${S.seedbox?.connected
                 ? `<button type="button" class="btn btn--ghost" id="g-remote">${icon("server")}Fichier ou dossier sur la seedbox…</button>
                    <span class="guide__hint">${esc(S.seedbox.label || "Seedbox")} connectée.</span>`
@@ -2559,16 +2768,16 @@ function guideOpenHtml() {
                    <span class="guide__hint">Pour la mise en seed, et pour faire calculer les .torrent par la seedbox.</span>`}
         </div>
         <div class="guide__card">
-            <span class="guide__kicker">Veldra s'en occupe tout seul</span>
-            <div class="guide__auto">${faits.map(([label, note]) =>
-                `<span class="guide__line">${icon("check")}${esc(label)}${note ? `<em>${esc(note)}</em>` : ""}</span>`).join("")}</div>
+            <span class="guide__kicker">État de la préparation</span>
+            <div class="guide__auto">${health.map(([label, note]) =>
+                `<span class="guide__line">${esc(label)} <em>${esc(note)}</em></span>`).join("")}</div>
         </div>`;
 }
 
 function guideWorkHtml() {
+    const title = { publish: "Publication en cours…", create: "Création des torrents…", scan: "Analyse des publications…" };
     return `<div>
-            <h1 class="guide__title">${G.busy === "publish" ? "Publication en cours…" : "Veldra prépare vos publications…"}</h1>
-            <p class="guide__lead">${G.busy === "publish" ? "Ne fermez pas la fenêtre." : "Lecture des fichiers, titres, fiches et catégories. Cela peut prendre une minute."}</p>
+            <h1 class="guide__title">${title[G.busy] || title.scan}</h1>
         </div>
         <div class="guide__card">
             <div class="guide__progress" id="g-progress"><i style="width:${G.progress}%"></i></div>
@@ -2577,15 +2786,30 @@ function guideWorkHtml() {
 }
 
 function guideCreateHtml() {
-    const name = displayPath(ui.scanFolder || S.folder || "");
+    const client = S.client;
+    const clientMethod = isRemote(G.source) && client?.configured && ["qbittorrent", "rutorrent"].includes(client.type);
     return `<div>
-            <h1 class="guide__title">Aucun .torrent dans ce dossier.</h1>
-            <p class="guide__lead">Il contient sans doute vos fichiers vidéo. Veldra peut créer les .torrent pour vous, puis enchaîner tout seul sur la préparation.</p>
+            <h1 class="guide__title">Créer les torrents</h1>
+            <p class="guide__lead">L’analyse démarre après la création.</p>
         </div>
         <div class="guide__card">
-            <span class="guide__kicker">Dossier choisi</span>
-            <span class="guide__hint">${esc(name)}</span>
+            <span>${esc(displayPath(G.source))}</span>
+            ${clientMethod ? `<label class="field"><span class="field__label">Créer avec</span>
+                <select class="input" id="g-create-method">
+                    <option value="seedbox"${G.createMethod !== client.type ? " selected" : ""}>Seedbox (SFTP)</option>
+                    <option value="${client.type}"${G.createMethod === client.type ? " selected" : ""}>${esc(client.types?.[client.type] || client.type)}</option>
+                </select>
+            </label>` : ""}
+            <button type="button" class="link" id="g-create-settings">Options avancées de création</button>
         </div>`;
+}
+
+function startGuideCreate(options) {
+    G.createOptions = options;
+    G.expectedTorrent = options.expected_torrent || "";
+    G.phase = "work"; G.busy = "create"; G.progress = 0; G.label = "Préparation des fichiers…";
+    renderGuide();
+    send("createStart", JSON.stringify(options));
 }
 
 function suggestedMovieFile(entries) {
@@ -2594,6 +2818,24 @@ function suggestedMovieFile(entries) {
     if (features.length !== 1) return "";
     const [file] = features;
     return /(?:^|[. _-])(?:S\d{1,3}[. _-]*E\d+|\d{1,3}x\d{2,3})/i.test(file.name) ? "" : file.path;
+}
+
+function shouldCreateSeparately(entries) {
+    const payload = entries.filter(({ name }) => !name.startsWith(".") &&
+        !/\.(?:torrent(?:\.tmp)?|nfo|srt|ass|sub|jpg|jpeg|png)$/i.test(name));
+    if (payload.length < 2) return false;
+    const seasons = payload.map(({ dir, name }) => {
+        const episode = !dir && /^(.*?)[. _-]+(?:S(\d{1,3})[. _-]*E\d+|(\d{1,3})x\d{2,3})/i.exec(name);
+        return episode ? episode[1].toLowerCase().replace(/[. _-]+/g, " ") + "/" + Number(episode[2] || episode[3]) : "";
+    });
+    return !seasons[0] || seasons.some((season) => season !== seasons[0]);
+}
+
+function guideGroup(row) {
+    if (row.category === "films") return "Films";
+    if (row.category === "series") return "Séries";
+    if (row.category === "livres-bd") return "Livres et BD";
+    return !row.category && row.video ? "Films ou séries à identifier" : "Autres";
 }
 
 function guideError(title, message) {
@@ -2620,48 +2862,75 @@ function guideReportHtml() {
     const c = guideCounts();
     const rows = ui.order.map((id) => ui.rows.get(id));
     const groups = [
-        ["fix", "À vérifier", "Répondre"],
-        ["ready", "Publications à relire", "Modifier"],
+        ["fix", "À compléter", true],
+        ["ready", "Prêts à publier", true],
         ["done", "Déjà traitées", ""],
     ];
+    const ignored = rows.filter((row) => ["ignored", "already"].includes(guideBucket(row)));
     return `<div>
             <h1 class="guide__title">Relisez vos publications.</h1>
-            <p class="guide__lead">${plural(c.ready, "publication prête", "publications prêtes")} · ${c.fix} à vérifier.
-            Vous pourrez vérifier les descriptions et confirmer l’envoi à l’étape suivante.</p>
+            <p class="guide__lead">${plural(c.ready, "publication prête", "publications prêtes")} · ${c.fix} à compléter · ${ignored.length} ignoré(s).</p>
+            ${ui.status.blocked ? `<p class="notice notice--warn">${esc(ui.status.blocked)}</p>` : ""}
+            <p class="guide__hint">${ui.connected ? `Les torrents seront déposés en attente sur ${esc(hostOf(ui.site))}.` : "Connectez-vous à Veldra pour publier."}</p>
+            ${G.preseedResult ? `<p class="guide__hint" role="status">${esc(G.preseedResult)}</p>` : ""}
         </div>
-        <div class="guide__row">
-            <button type="button" class="btn btn--ghost" id="g-nfo">${icon("text")}Créer un NFO</button>
-            <span class="guide__hint">Lire les codecs et les langues d’une vidéo sur ce PC ou sur la seedbox.</span>
-        </div>
+        ${ignored.length ? `<details class="guide__card"><summary>${plural(ignored.length, "torrent ignoré", "torrents ignorés")}</summary>
+            ${ignored.map((row) => `<div class="guide__q"><div><b>${esc(row.file)}</b><small>${esc(
+                guideBucket(row) === "already" ? "Déjà traité" : row.editable ? "Groupe écarté pour cet envoi" : row.warning || "Fichier illisible"
+            )}</small></div>
+                ${guideBucket(row) === "already" && row.editable ? `<button type="button" class="btn btn--ghost btn--sm" data-seed-existing="${row.id}">Envoyer au client BitTorrent</button>` : ""}
+            </div>`).join("")}</details>` : ""}
+        <div class="guide__row">${[...new Set(rows.filter((row) => row.editable).map(guideGroup))].map((group) => {
+            const members = rows.filter((row) => guideGroup(row) === group &&
+                ["ready", "fix", "ignored"].includes(guideBucket(row)) && row.editable);
+            if (!members.length) return "";
+            const excluded = members.every((row) => G.excluded.has(row.id));
+            return `<label class="check"><input type="checkbox" data-guide-group="${esc(group)}"${excluded ? "" : " checked"}>
+                <span>${esc(group)} (${members.length})</span></label>`;
+        }).join("")}</div>
         ${groups.map(([bucket, label, action]) => {
-            const items = rows.filter((row) => rowBucket(row) === bucket);
+            const items = rows.filter((row) => guideBucket(row) === bucket);
             if (!items.length) return "";
             return `<section class="guide__card${bucket === "fix" ? " guide__card--todo" : ""}">
                 <span class="guide__kicker">${label} (${items.length})</span>
-                ${items.map((row) => {
+                ${Object.entries(Object.groupBy(items, guideGroup)).map(([group, members]) => `
+                    <h3>${esc(group)} (${members.length})</h3>${members.map((row) => {
                     const details = [row.file, row.category, row.attrs, row.size, row.seed].filter(Boolean).join(" · ");
+                    const title = G.titles.get(row.id) || row.title;
                     return `<div class="guide__q">
-                        <div><b>${esc(row.title || row.file)}</b><small>${esc(details)}</small>
+                        <div><b>${esc(title || row.file)}</b><small>${esc(details)}</small>
                             ${row.warning ? `<span>${esc(row.warning)}</span>` : ""}
-                            ${!row.editable && action ? "<small>Corrigez le fichier puis relancez l’analyse.</small>" : ""}
+                            ${row.tmdb_note ? `<small>${esc(row.tmdb_note)}</small>` : ""}
+                            ${bucket === "ready" ? requestSelect(`g-request-${row.id}`, G.requests || [], row, G.requestChoices?.get(row.id)) : ""}
+                            ${existingVersionsHtml(row.existing_versions, row.possible_duplicate)}
+                            ${bucket === "ready" && row.suggested && row.suggested !== row.title ? `
+                                <small>Titre actuel · ${esc(row.title)}</small><small>Titre proposé · ${esc(row.suggested)}</small>
+                                <button type="button" class="link" data-title="${row.id}">${G.titles.has(row.id) ? "Garder le titre actuel" : "Utiliser le titre proposé"}</button>` : ""}
                         </div>
-                        ${action && row.editable ? `<button type="button" class="btn btn--ghost btn--sm" data-fix="${esc(String(row.id))}">${action}</button>` : ""}
+                        ${action ? `<div>${bucket === "ready" || row.category_error
+                            ? `<button type="button" class="btn btn--ghost btn--sm" data-fix="${row.id}">${bucket === "fix" ? esc(guideQuestion(row)) : "Modifier"}</button>` : ""}
+                            ${S.tmdb_mode !== "off" && ["films", "series"].includes(row.category) ?
+                                `<button type="button" class="link" data-tmdb="${row.id}">Choisir la fiche TMDB</button>` : ""}</div>` : ""}
                     </div>`;
-                }).join("")}
+                }).join("")}`).join("")}
             </section>`;
-        }).join("")}`;
+        }).join("")}
+        <details class="guide__card"><summary>Rapport technique (facultatif)</summary>
+            <button type="button" class="link" id="g-nfo">Créer un rapport NFO</button>
+        </details>`;
 }
 
 function guideDoneHtml() {
     const e = G.summary || {};
     const c = guideCounts();
-    const seed = S.client?.type
-        ? "Vérifiez dans votre client BitTorrent que le partage a démarré."
-        : "Aucun client BitTorrent configuré. Pour partager les fichiers, ajoutez les torrents publiés à votre client.";
+    const seed = G.clientResult ? "" : S.client?.configured
+        ? `Envoyez les torrents publiés à ${(S.client.types || {})[S.client.type] || S.client.type} pour démarrer le partage.`
+        : "Choisissez votre client BitTorrent pour partager les torrents publiés.";
     return `<div>
             <h1 class="guide__title">${e.stopped ? "Publication arrêtée" : "Bilan de la publication"}</h1>
             <p class="guide__lead">${esc(e.summary || "Aucun envoi confirmé.")}</p>
-            ${c.sent ? `<p class="guide__lead">${seed}</p>` : ""}
+            ${e.fulfilled_request ? `<p>${requestFulfilment}</p>` : ""}
+            ${e.submitted_ids?.length && seed ? `<p class="guide__lead">${esc(seed)}</p>` : ""}
             ${e.submitted_ids?.length ? '<p class="guide__hint">Si la publication est en attente, le tracker doit voir votre compte en seed avant que le staff puisse la valider. La première annonce peut prendre un moment.</p>' : ""}
             ${G.clientResult ? `<p class="guide__hint" role="status">${esc(G.clientResult)}</p>` : ""}
         </div>
@@ -2693,7 +2962,7 @@ function guideFoot() {
     } else if (G.phase === "create") {
         foot.innerHTML = `<button type="button" class="btn btn--primary" id="g-create">Créer les .torrent</button>
             <button type="button" class="btn btn--ghost" id="g-other">Choisir un autre dossier</button>
-            <span class="grow"></span><span class="guide__hint">Vos fichiers ne sont ni déplacés ni modifiés.</span>`;
+            <span class="grow"></span>`;
     } else if (G.phase === "error") {
         foot.innerHTML = `<button type="button" class="btn btn--primary" id="g-back">Retour</button>
             <button type="button" class="btn btn--ghost" id="g-other">Changer de dossier</button>
@@ -2701,17 +2970,23 @@ function guideFoot() {
             <span class="grow"></span><button type="button" class="link" id="g-journal">Journal</button>`;
     } else if (G.phase === "done") {
         const submitted = G.summary?.submitted_ids?.length;
-        foot.innerHTML = `${submitted ? '<button type="button" class="btn btn--primary" id="g-client">Envoyer au client BitTorrent</button>' : ""}
+        const manual = submitted && (!G.clientResult || G.clientNeedsAttention);
+        foot.innerHTML = `${manual ? `<button type="button" class="btn btn--primary" id="g-client"${ui.status.tool ? " disabled" : ""}>Envoyer au client BitTorrent</button>` : ""}
             ${submitted ? `<button type="button" class="btn btn--ghost" id="g-check-seed">Mes dépôts en attente</button>` : ""}
-            <button type="button" class="btn ${submitted ? "btn--ghost" : "btn--primary"}" id="g-again">Publier un autre dossier</button>
+            <button type="button" class="btn ${manual ? "btn--ghost" : "btn--primary"}" id="g-again"${ui.status.tool ? " disabled" : ""}>Publier un autre dossier</button>
             <span class="grow"></span><button type="button" class="link" id="g-journal">Journal</button>`;
     } else {
-        const questions = guideQuestions().filter((row) => row.editable);
-        foot.innerHTML = `${questions.length ? `<button type="button" class="btn btn--primary" id="g-answer">Répondre à la question 1</button>` : ""}
-            <button type="button" class="btn ${questions.length ? "btn--ghost" : "btn--primary"}" id="g-publish"${sendable ? "" : " disabled"}>
-                ${sendable ? `Publier ${plural(sendable, "torrent", "torrents")}` : "Rien à publier"}</button>
+        const [question] = guideQuestions();
+        const busy = ui.status.publishing || ui.status.scanning || ui.status.creating || ui.status.tool;
+        const ready = sendable && !busy && !ui.status.blocked && !G.submitting;
+        foot.innerHTML = `${sendable
+            ? ui.connected ? `<button type="button" class="btn btn--primary" id="g-publish"${ready ? "" : " disabled"}>Publier ${plural(sendable, "torrent", "torrents")}</button>`
+                : '<button type="button" class="btn btn--primary" id="g-login">Se connecter pour publier</button>'
+            : question ? `<button type="button" class="btn btn--primary" id="g-answer">${esc(guideQuestion(question))}</button>` : ""}
+            ${sendable && ui.connected ? `<button type="button" class="btn btn--ghost" id="g-prepare-client"${busy || G.submitting ? " disabled" : ""}>Préparer le partage dans le client</button>` : ""}
             <span class="grow"></span>
             <button type="button" class="link" id="g-client">${S.client?.type ? "Réglages du client" : "Connecter un client BitTorrent"}</button>
+            ${c.already ? '<button type="button" class="link" id="g-check-seed">Mes dépôts en attente</button>' : ""}
             <button type="button" class="link" id="g-options">Réglages de l'analyse</button>
             <button type="button" class="link" id="g-other">Changer de dossier</button>`;
     }
@@ -2722,11 +2997,98 @@ function guideSendToClient() {
     if (ids?.length) clientModal(undefined, undefined, ids);
 }
 
+function prepareGuideClient() {
+    const ids = [...ui.rows.values()].filter((row) => guideBucket(row) === "ready").map((row) => row.id);
+    if (ids.length) clientModal(undefined, undefined, ids, false, true);
+}
+
+function offerGuideClientPreparation() {
+    if (G.offeredPreparation || G.phase !== "report" || !ui.status.can_publish ||
+        ui.status.tool || ui.modalDepth || !guideCounts().ready) return;
+    G.offeredPreparation = true;
+    const prompt = modal({
+        title: "Préparer le partage avant de publier ?",
+        body: "<p>Veldra peut envoyer les torrents prêts à ton client BitTorrent et lui faire vérifier les fichiers. Tu pourras ensuite confirmer la publication.</p>",
+        actions: [["Continuer sans préparer"], ["Préparer le partage", () => {
+            closeModal(prompt);
+            prepareGuideClient();
+            return false;
+        }, "primary"]],
+    });
+}
+
 function guideNfo() {
     const rows = ui.order.map((id) => ui.rows.get(id));
     const row = rows.find((item) => item.nfo_source && item.warning?.includes("Langue audio"))
         || rows.find((item) => item.nfo_source);
     nfoModal({ source: row?.nfo_source || "" });
+}
+
+function guideTitleChoices(rows) {
+    return rows.filter((row) => row.suggested && row.suggested !== row.title);
+}
+
+function guidePublish() {
+    if (G.submitting) return;
+    const rows = [...ui.rows.values()].filter((row) => guideBucket(row) === "ready");
+    const requestIds = new Map(rows.map((row) => [row.id,
+        requestChoice(row, G.requests || [], G.requestChoices?.get(row.id))]));
+    const choices = guideTitleChoices(rows);
+    if (!choices.length) return sendGuidedPublication(rows, new Map(), requestIds);
+    const panel = modal({
+        title: "Quel titre veux-tu publier ?",
+        body: choices.map((row) => `<div class="field" data-title-choice="${row.id}">
+            <label for="g-title-choice-${row.id}">Titre pour ${esc(row.file)}</label>
+            <select class="input" id="g-title-choice-${row.id}">
+                <option value="suggested" selected>Proposition Veldra · ${esc(row.suggested)}</option>
+                <option value="current">Titre actuel · ${esc(row.title)}</option>
+                <option value="custom">Autre titre…</option>
+            </select>
+            <input class="input" aria-label="Autre titre pour ${esc(row.file)}" maxlength="255" hidden>
+        </div>`).join("") + '<p class="form-error" id="g-title-error" hidden></p>',
+        actions: [["Annuler"], ["Publier", async () => {
+            if (G.submitting) return false;
+            const titles = new Map();
+            for (const row of choices) {
+                const field = $(`[data-title-choice="${row.id}"]`, panel);
+                const select = $("select", field), input = $("input", field);
+                const title = { suggested: row.suggested, current: row.title, custom: input.value.trim() }[select.value];
+                if (!title) {
+                    const error = $("#g-title-error", panel);
+                    error.textContent = "Choisis ou saisis un titre pour chaque torrent.";
+                    error.hidden = false;
+                    (select.value === "custom" ? input : select).focus();
+                    return false;
+                }
+                titles.set(row.id, title);
+            }
+            return await sendGuidedPublication(rows, titles, requestIds);
+        }, "primary"]],
+    });
+    $$("[data-title-choice]", panel).forEach((field) => {
+        const select = $("select", field), input = $("input", field);
+        select.onchange = () => {
+            input.hidden = select.value !== "custom";
+            if (!input.hidden) input.focus();
+        };
+    });
+}
+
+async function sendGuidedPublication(rows, titles, requestIds) {
+    G.submitting = true;
+    guideFoot(); guideWire();
+    try {
+        const selection = Object.fromEntries(rows.map((row) => [row.id, {
+            title: titles.get(row.id) || G.titles.get(row.id) || row.title,
+            request_id: requestIds.get(row.id),
+        }]));
+        const error = await call("publishGuided", JSON.stringify(selection));
+        if (error) alertModal("Publication impossible", error);
+        return !error;
+    } finally {
+        G.submitting = false;
+        if (G.phase === "report") { guideFoot(); guideWire(); }
+    }
 }
 
 function guideWire() {
@@ -2769,7 +3131,8 @@ function guideWire() {
             }
         }
         if (!torrentName) {
-            createModal({ source: file, output: folder });
+            G.source = file; G.sourceIsFile = true; G.phase = "create";
+            renderGuide();
             return;
         }
         const options = { created_files: [torrentName], recursive: false, limit: 0 };
@@ -2794,32 +3157,98 @@ function guideWire() {
     });
     on("#g-create", async (event) => {
         const button = event.currentTarget;
-        const folder = ui.scanFolder || S.folder;
+        const folder = G.sourceIsFile ? parentOf(G.source) : G.source;
         button.disabled = true;
         try {
-            const data = await listDirectory(folder);
+            const data = G.sourceIsFile ? {} : await listDirectory(folder);
             if (!button.isConnected) return;
-            const movie = data.error || data.truncated ? "" : suggestedMovieFile(data.entries || []);
-            if (movie) await prepareFile(movie, data);
-            else createModal({ source: folder, output: folder });
+            if (data.error || data.truncated) {
+                alertModal("Création indisponible", data.error || "Choisissez un sous-dossier pour créer les torrents.");
+                return;
+            }
+            const entries = data.entries || [];
+            const each = !G.sourceIsFile && shouldCreateSeparately(entries);
+            const movie = G.sourceIsFile || each ? "" : suggestedMovieFile(entries);
+            const source = movie || G.source;
+            const output = G.sourceIsFile ? parentOf(source) : folder;
+            const method = isRemote(source) ? ($("#g-create-method")?.value || "seedbox") : "local";
+            if (each && method !== "seedbox" && isRemote(source)) {
+                alertModal("Création en lot", "Choisis Seedbox (SFTP) pour créer un torrent par contenu, ou sélectionne un fichier à créer avec le client.");
+                return;
+            }
+            const expected_torrent = G.sourceIsFile || movie ? source.split(/[\\/]/).pop() + ".torrent" : "";
+            startGuideCreate({
+                method, source, output, each, expected_torrent, private: true,
+                guided_scan: expected_torrent ? undefined : scanOptions(),
+            });
         } finally {
             button.disabled = false;
         }
     });
-    on("#g-stop", () => send(G.busy === "publish" ? "publishStop" : "scanCancel"));
-    on("#g-answer", () => { const first = guideQuestions().find((row) => row.editable); if (first) editRow(Number(first.id)); });
-    on("#g-publish", () => publish());
+    const creationMethod = $("#g-create-method");
+    if (creationMethod) creationMethod.onchange = () => { G.createMethod = creationMethod.value; };
+    on("#g-create-settings", () => createModal({ source: G.source, output: G.sourceIsFile ? parentOf(G.source) : G.source }));
+    on("#g-stop", () => send({ publish: "publishStop", create: "createCancel", scan: "scanCancel" }[G.busy]));
+    on("#g-answer", () => { const [first] = guideQuestions(); if (first) editRow(first.id, guideQuestion(first)); });
+    on("#g-publish", guidePublish);
+    on("#g-prepare-client", prepareGuideClient);
+    on("#g-login", () => showScreen("login"));
     on("#g-back", () => enterGuide());
     on("#g-again", () => { G.phase = "open"; renderGuide(); });
     on("#g-journal", () => toggleJournal(true));
     on("#g-options", () => optionsModal());
     on("#g-nfo", guideNfo);
     on("#g-remote", pickSeedbox);
+    on("#g-nas", () => {
+        const pickNasSftp = async () => {
+            const chosen = await pickRemote("Choisir un dossier sur le NAS", S.seedbox?.home || "");
+            scanChosenFolder(chosen);
+        };
+        const dialog = modal({
+            title: "Ouvrir un dossier NAS",
+            body: `<p>Choisissez « Dossier réseau Windows » pour un partage accessible dans l’Explorateur, ou « Connexion SFTP » si votre NAS propose un accès SSH.</p>
+            <label class="field"><span class="field__label">Chemin du partage Windows (facultatif)</span>
+                <input class="input" id="g-nas-path" placeholder="\\\\MonNAS\\Vidéos" spellcheck="false">
+                <span class="field__help">Laissez le champ vide pour parcourir les dossiers dans Windows.</span></label>`,
+            actions: [
+                ["Annuler"],
+                ["Dossier réseau Windows", async () => {
+                    const path = $("#g-nas-path", dialog).value.trim();
+                    scanChosenFolder(path || await call("pickFolder", "Choisir un dossier réseau", ""));
+                }, "primary"],
+                ["Connexion SFTP", () => seedboxModal(pickNasSftp, true)],
+            ],
+        });
+    });
     on("#g-seedbox", () => seedboxModal());
-    on("#g-client", () => G.phase === "done" ? guideSendToClient() : clientModal());
-    on("#g-check-seed", () => openSiteWindow("pending"));
+    on("#g-client", () => G.phase === "done" ? guideSendToClient() : clientModal(undefined, undefined, undefined, true));
+    on("#g-check-seed", () => send("openUrl", new URL("/upload#mes-envois", ui.site).href));
     on("#g-hand", () => createModal({ source: S.folder || "", output: S.folder || "" }));
-    $$("#g-main [data-fix]").forEach((b) => { b.onclick = () => editRow(Number(b.dataset.fix)); });
+    $$("#g-main [data-fix]").forEach((b) => { b.onclick = () => {
+        const row = ui.rows.get(Number(b.dataset.fix));
+        editRow(row.id, guideBucket(row) === "fix" ? guideQuestion(row) : "");
+    }; });
+    $$("#g-main [data-tmdb]").forEach((b) => { b.onclick = () => chooseGuideTmdb(Number(b.dataset.tmdb)); });
+    $$('#g-main select[id^="g-request-"]').forEach((select) => {
+        select.onchange = () => (G.requestChoices ||= new Map()).set(Number(select.id.slice("g-request-".length)), Number(select.value));
+    });
+    $$("#g-main [data-seed-existing]").forEach((b) => {
+        b.onclick = () => clientModal(undefined, undefined, [Number(b.dataset.seedExisting)]);
+    });
+    $$("#g-main [data-guide-group]").forEach((control) => { control.onchange = () => {
+        for (const row of ui.rows.values()) {
+            if (!row.editable || guideGroup(row) !== control.dataset.guideGroup) continue;
+            if (control.checked) G.excluded.delete(row.id);
+            else G.excluded.add(row.id);
+        }
+        renderGuide();
+    }; });
+    $$("#g-main [data-title]").forEach((b) => { b.onclick = () => {
+        const id = Number(b.dataset.title);
+        if (G.titles.has(id)) G.titles.delete(id);
+        else G.titles.set(id, ui.rows.get(id).suggested);
+        renderGuide();
+    }; });
 }
 
 document.addEventListener("DOMContentLoaded", () => {

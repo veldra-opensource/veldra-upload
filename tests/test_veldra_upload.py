@@ -478,6 +478,22 @@ class AutoPackTests(TorrentFixtureMixin, unittest.TestCase):
 
 
 class SuggestedTitleTests(unittest.TestCase):
+    def test_title_preserves_f1_markers_and_omits_mixed_audio_codecs(self):
+        item = core.PreviewItem(
+            Path("F1.torrent"), category_slug="films", title=(
+                "F1.The.Movie.2025.MULTi.VFF.VFQ.Hybrid.2160p.UHD.BluRay.REMUX."
+                "CUSTOM.DV.HDR10Plus.HEVC.TrueHD.7.1.Atmos-ONLY.mkv"
+            ), technical_report=(
+                "Vidéo : H.265 / HEVC · 3840 × 2160 · yuv420p10le · PQ\n"
+                "Audio 1 : fre · E-AC-3 · 5.1 · VFF\n"
+                "Audio 2 : fre · AC-3 · 5.1 · VFQ"
+            ),
+        )
+        self.assertEqual(
+            core.suggest_veldra_title(item),
+            "F1.The.Movie.2025.CUSTOM.HYBRID.MULTi.VFF.VFQ.2160p.UHD.BluRay.REMUX.10bits.DV.HDR10PLUS.HEVC-ONLY",
+        )
+
     def test_title_keeps_apostrophes_commas_and_ampersands(self):
         item = core.PreviewItem(Path("film.torrent"), category_slug="films",
                                 title="Harry Potter à l’école des sorciers (2001)")
@@ -542,6 +558,43 @@ class SuggestedTitleTests(unittest.TestCase):
         self.assertIn(".BluRay.REMUX.HDR.", core.suggest_veldra_title(item))
         self.assertEqual(core.resolve_attributes(core.Config(), {"attributes": "source:bluray"}, release, 1, catalog)[0], [1])
 
+    def test_title_proposals_preserve_declared_tags_in_heterogeneous_releases(self):
+        examples = (
+            ("8 femmes 2002 VOF 1080p Bluray HDLight x265 HE-AAC 5.1-E.T",
+             "8.femmes.2002.VOF.1080p.BluRay.HDLight.HE-AAC5.1.x265-E.T"),
+            ("[V3X] La veille (2015) MULTi (VFF-VO-VFQ) [1080p] BluRay x264-PopHD",
+             "La.veille.2015.MULTi.VFF.VO.VFQ.1080p.BluRay.x264-PopHD"),
+        )
+        for original, expected in examples:
+            with self.subTest(original=original):
+                item = core.PreviewItem(Path("film.torrent"), title=original, category_slug="films")
+                self.assertEqual(core.suggest_veldra_title(item), expected)
+                self.assertEqual(item.title, original)
+
+    def test_title_keeps_collector_edition_once(self):
+        for original, expected in (
+            ("Avatar (2009) Édition Collector 1080p BluRay x264", "Avatar.2009.Edition.Collector.1080p.BluRay.x264"),
+            ("Avatar.Edition.Collector.2009.1080p.BluRay.x264", "Avatar.2009.Edition.Collector.1080p.BluRay.x264"),
+            ("Avatar.2009.Extended.Collectors.Edition.TRUEFRENCH.1080p.BluRay.DTS.x264-NOTAG.mkv",
+             "Avatar.2009.Extended.Collectors.Edition.VFF.1080p.BluRay.DTS.x264-NOTAG"),
+        ):
+            with self.subTest(original=original):
+                item = core.PreviewItem(Path("avatar.torrent"), title=original, category_slug="films")
+                self.assertEqual(core.suggest_veldra_title(item), expected)
+
+    def test_title_keeps_group_when_resolution_is_only_in_attributes(self):
+        item = core.PreviewItem(Path("film.torrent"), category_slug="films",
+                                title="Cendrillon.1950.TRUEFRENCH.BluRay.x264-mickbef59.mkv",
+                                attribute_labels=["Résolution : 1080p"])
+        self.assertEqual(core.suggest_veldra_title(item), "Cendrillon.1950.VFF.1080p.BluRay.x264-mickbef59")
+
+    def test_title_separates_ac3_from_channel_layout(self):
+        for audio in ("AC35.1", "AC3.5.1", "AC3 5.1"):
+            with self.subTest(audio=audio):
+                item = core.PreviewItem(Path("film.torrent"), category_slug="films",
+                                        title=f"American.Assassin.2017.1080p.BluRay.{audio}.AV1")
+                self.assertEqual(core.suggest_veldra_title(item), "American.Assassin.2017.1080p.BluRay.AC3.5.1.AV1")
+
     def test_published_title_keeps_declared_release_tags(self):
         item = core.PreviewItem(Path("aquaman.torrent"), category_slug="films", title=(
             "AQUAMAN.2018.IMAX.2160P.CUSTOM.VF2.MULTi.BLURAY.REMUX.HEVC."
@@ -555,6 +608,17 @@ class SuggestedTitleTests(unittest.TestCase):
         item = core.PreviewItem(Path("film.torrent"), category_slug="films",
             title="Film.2018.1080p", attribute_labels=["Source : BluRay (auto, nom)"])
         self.assertEqual(core.suggest_veldra_title(item), "Film.2018.1080p.BluRay")
+
+    def test_series_pack_uses_matching_episode_names_in_generic_folder(self):
+        path = Path("mes series.torrent")
+        meta = core.TorrentMeta(path, "mes series", "hash", 2, 2, True, None, multi_file=True, files=[
+            (("LEGO.Masters.France.S05E01.FRENCH.1080p.WEB-DL.mkv",), 1),
+            (("LEGO.Masters.France.S05E02.FRENCH.1080p.WEB-DL.mkv",), 1),
+        ])
+        item = core.PreviewItem(path, meta=meta, title="mes series", category_slug="series")
+        self.assertEqual(core.suggest_veldra_title(item), "LEGO.Masters.France.S05.FRENCH.1080p.WEB-DL")
+        meta.files[1] = (("Autre.Serie.S05E02.FRENCH.1080p.WEB-DL.mkv",), 1)
+        self.assertEqual(core.suggest_veldra_title(item), "")
 
     def test_short_folder_with_video_release(self):
         meta = core.TorrentMeta(Path("Anaconda (2025).torrent"), "Anaconda (2025)", "hash", 100, 1, True, None,

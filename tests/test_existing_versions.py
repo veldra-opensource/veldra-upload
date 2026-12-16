@@ -4,6 +4,27 @@ from unittest.mock import patch
 import veldra_upload as core
 
 
+class ContentRequestsTests(unittest.TestCase):
+    @patch.object(core, "api_get_json")
+    def test_requests_are_optional_sorted_and_anonymous(self, request):
+        config = core.Config(token="test")
+        for error in (SystemExit("403"), SystemExit("404"), OSError("network")):
+            request.side_effect = error
+            self.assertEqual(core.open_content_requests(config), [])
+        request.side_effect = None
+        request.return_value = {"requests": []}
+        self.assertEqual(core.open_content_requests(config), [])
+        request.return_value = {"requests": [
+            {"id": 1, "title": "A", "bounty": 1, "votes": 8},
+            {"id": 2, "title": "B", "bounty": 2, "votes": 1, "requester": "private"},
+            {"id": 3, "title": "C", "bounty": 2, "votes": 2},
+        ]}
+        rows = core.open_content_requests(config)
+        self.assertEqual([entry["id"] for entry in rows], [3, 2, 1])
+        self.assertNotIn("requester", rows[1])
+        request.assert_called_with(config, "/api/v1/demandes")
+
+
 class ExistingVersionsTests(unittest.TestCase):
     def setUp(self):
         self.config = core.Config(token="test")

@@ -137,24 +137,51 @@ export async function connectClient({ type, address, username, password }) {
       modern = false;
       await rpc('session-get');
     }
-    return async (bytes, folder) => {
+    return async (bytes, folder, hash, start = false) => {
       const result = await rpc('torrent-add', { metainfo: bytes.toString('base64'),
         [modern ? 'download_dir' : 'download-dir']: folder, paused: true });
       if (result?.['torrent-duplicate'] || result?.torrent_duplicate) return { duplicate: true };
-      if (!result?.['torrent-added'] && !result?.torrent_added) throw Error('Transmission n’a pas confirmé l’ajout.');
+      const added = result?.['torrent-added'] || result?.torrent_added;
+      if (!added) throw Error('Transmission n’a pas confirmé l’ajout.');
+      if (start && Number.isInteger(added.id)) {
+        const ids = [added.id];
+        const left = modern ? 'left_until_done' : 'leftUntilDone';
+        const valid = modern ? 'have_valid' : 'haveValid';
+        const total = modern ? 'total_size' : 'totalSize';
+        try {
+          await rpc('torrent-verify', { ids });
+          const deadline = Date.now() + 55 * 60_000;
+          do {
+            await delay(2000);
+            const state = (await rpc('torrent-get', { ids, fields: ['status', left, valid, total] }))?.torrents?.[0];
+            if (!state) return { verification: 'unavailable' };
+            if (state.status === 1 || state.status === 2) continue;
+            if (state[left] !== 0 || !Number.isSafeInteger(state[total]) || state[total] <= 0 ||
+                state[valid] !== state[total]) return { verification: 'incomplete' };
+            await rpc('torrent-start', { ids });
+            const active = (await rpc('torrent-get', { ids, fields: ['status'] }))?.torrents?.[0]?.status;
+            return { verification: active === 5 || active === 6 ? 'started' : 'start_unconfirmed' };
+          } while (Date.now() < deadline);
+          return { verification: 'timeout' };
+        } catch { return { verification: 'unavailable' }; }
+      }
       return { duplicate: false };
     };
   }
   if (type !== 'qbittorrent') throw Error('Client BitTorrent inconnu.');
   const headers = { Origin: url.origin, Referer: base + '/' };
   const login = await send(base + '/api/v2/auth/login', headers, new URLSearchParams({ username, password }));
-  const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).find(value => value.startsWith('SID='));
-  if (!login.ok || !cookie || (await login.text()).trim() !== 'Ok.') throw Error('Connexion qBittorrent refusée.');
-  headers.Cookie = cookie;
-  return async (bytes, folder, hash) => {
+  const cookies = login.headers.getSetCookie().map(value => value.split(';', 1)[0].trim()).filter(Boolean);
+  if (!login.ok || !cookies.length || (await login.text()).trim() !== 'Ok.') throw Error('Connexion qBittorrent refusée.');
+  headers.Cookie = cookies.join('; ');
+  async function torrents(hash) {
     const info = await send(base + '/api/v2/torrents/info', headers, new URLSearchParams({ hashes: hash }));
-    const existing = info.ok ? await info.json().catch(() => null) : null;
-    if (!Array.isArray(existing)) throw Error('Impossible de vérifier les doublons dans qBittorrent.');
+    const entries = info.ok ? await info.json().catch(() => null) : null;
+    if (!Array.isArray(entries)) throw Error('Impossible de vérifier les doublons dans qBittorrent.');
+    return entries;
+  }
+  return async (bytes, folder, hash, start = false) => {
+    const existing = await torrents(hash);
     if (existing.some(torrent => torrent.hash === hash)) return { duplicate: true };
     const form = new FormData();
     form.set('torrents', new Blob([bytes]), 'release.torrent');
@@ -165,6 +192,30 @@ export async function connectClient({ type, address, username, password }) {
     form.set('paused', 'true');
     const reply = await send(base + '/api/v2/torrents/add', headers, form);
     if (!reply.ok || (await reply.text()).trim() !== 'Ok.') throw Error('qBittorrent a refusé le torrent.');
+    if (start) {
+      try {
+        const command = (name) => send(base + '/api/v2/torrents/' + name, headers, new URLSearchParams({ hashes: hash }));
+        const find = async () => (await torrents(hash)).find((entry) => entry.hash === hash);
+        for (let attempt = 0; attempt < 5 && !await find(); attempt++) await delay(1000);
+        if (!(await command('recheck')).ok) return { verification: 'unavailable' };
+        const deadline = Date.now() + 55 * 60_000;
+        do {
+          await delay(2000);
+          const state = await find();
+          if (!state) return { verification: 'unavailable' };
+          if (['checkingUP', 'checkingDL', 'checkingResumeData'].includes(state.state)) continue;
+          if (!['pausedUP', 'stoppedUP'].includes(state.state) || state.progress !== 1 || state.amount_left !== 0) {
+            return { verification: 'incomplete' };
+          }
+          let reply = await command('start');
+          if (reply.status === 404) reply = await command('resume');
+          const active = reply.ok && await find();
+          return { verification: active && ['uploading', 'stalledUP', 'queuedUP', 'forcedUP'].includes(active.state)
+            ? 'started' : 'start_unconfirmed' };
+        } while (Date.now() < deadline);
+        return { verification: 'timeout' };
+      } catch { return { verification: 'unavailable' }; }
+    }
     return { duplicate: false };
   };
 }

@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { fileUnder } from './torrent.mjs';
 import { detectMediaAttributes } from './media-attributes.mjs';
 
@@ -23,6 +24,9 @@ const entries = [
 export async function mediaToolReady() {
   if (probeExecutable) return true;
   const candidates = ['ffprobe'];
+  if (process.platform === 'win32') {
+    candidates.push(fileURLToPath(new URL('./runtime/ffprobe.exe', import.meta.url)));
+  }
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
     candidates.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffprobe.exe'));
   }
