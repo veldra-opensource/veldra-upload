@@ -159,6 +159,22 @@ class InstallTests(unittest.TestCase):
             with self.assertRaises(updater.UpdateError):
                 updater.update_executable(release())
 
+    def test_quick_start_never_downloads_the_standalone_executable(self) -> None:
+        target = Path("veldra-upload.exe").resolve()
+        with patch.object(sys, "platform", "win32"), patch.object(updater, "is_frozen", return_value=True):
+            with patch.object(sys, "executable", str(target)), patch.object(sys, "_MEIPASS", str(target.parent / "_internal"), create=True):
+                with patch.object(updater, "download_and_verify") as download:
+                    with self.assertRaisesRegex(updater.UpdateError, "ZIP complet"):
+                        updater.update_executable(release())
+                    download.assert_not_called()
+
+    def test_linux_restart_resets_the_bootloader_environment(self) -> None:
+        target = Path("veldra-upload")
+        with patch.object(sys, "platform", "linux"), patch.object(updater.os, "execve") as execute:
+            updater.restart(target, ["--version"])
+        self.assertEqual(execute.call_args.args[:2], (str(target), [str(target), "--version"]))
+        self.assertEqual(execute.call_args.args[2]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

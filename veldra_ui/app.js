@@ -1964,7 +1964,7 @@ function updateModal(u) {
         title: `Version ${u.version} disponible`,
         body: `<p>Vous avez la version ${esc(u.current)}. ${u.installable
             ? `La version pour ${esc(u.system)} sera téléchargée depuis GitHub, son empreinte SHA-256 vérifiée, puis elle remplacera celle-ci.`
-            : `Téléchargez-la sur la page du projet.`}</p>
+            : u.quick_start ? "Téléchargez et extrayez le ZIP complet de démarrage rapide." : "Téléchargez-la sur la page du projet."}</p>
             ${u.notes ? `<pre class="notes">${esc(u.notes)}</pre>` : ""}
             <div id="u-progress" hidden><div class="bigbar"><i id="u-bar"></i></div><p id="u-text" style="margin-top:8px">Téléchargement…</p></div>`,
         actions: u.installable

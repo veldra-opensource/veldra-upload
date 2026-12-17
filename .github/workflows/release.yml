@@ -127,17 +127,19 @@ jobs:
           if ($process.ExitCode -ne 0) { exit $process.ExitCode }
           Compress-Archive -Path $folder -DestinationPath 'dist/veldra-upload-windows-x86_64-demarrage-rapide.zip'
 
-      - name: Vérifier WebView2 dans le paquet Windows
+      - name: Vérifier la relance du ZIP et de l’exécutable Windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           QTWEBENGINE_DISABLE_SANDBOX: "1"
         run: |
-          if (!(Test-Path 'dist/Veldra-Upload-Demarrage-Rapide/_internal/webview2/UploadHost.exe')) {
+          Expand-Archive -LiteralPath 'dist/veldra-upload-windows-x86_64-demarrage-rapide.zip' -DestinationPath 'dist/verify-restart'
+          $quick = 'dist/verify-restart/Veldra-Upload-Demarrage-Rapide'
+          if (!(Test-Path "$quick/_internal/webview2/UploadHost.exe")) {
             throw 'Hôte WebView2 absent du paquet Windows.'
           }
-          $process = Start-Process -FilePath 'dist/Veldra-Upload-Demarrage-Rapide/veldra-upload.exe' -ArgumentList '--verifier-bureau' -WindowStyle Hidden -Wait -PassThru
-          exit $process.ExitCode
+          python packaging/verify-windows-restart.py "$quick/veldra-upload.exe" "dist/${{ matrix.asset }}"
+          exit $LASTEXITCODE
 
       # L'interface bureau doit pouvoir s'importer depuis l'exécutable (Qt
       # WebEngine et ses bibliothèques sont bien embarqués).

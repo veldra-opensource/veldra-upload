@@ -99,6 +99,13 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def is_windows_quick_start() -> bool:
+    if not sys.platform.startswith("win") or not is_frozen():
+        return False
+    internal = getattr(sys, "_MEIPASS", None)
+    return bool(internal and Path(internal).resolve() == Path(sys.executable).resolve().parent / "_internal")
+
+
 def _check_url(url: str) -> None:
     parts = urlparse(url)
     if (parts.scheme != "https" or (parts.hostname or "").lower() not in ALLOWED_HOSTS
@@ -287,12 +294,13 @@ def cleanup_old_binary() -> None:
 
 def restart(target: Path, argv: list[str]) -> None:
     """Relance le programme mis à jour."""
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
     if sys.platform.startswith("win"):
         import subprocess
 
-        subprocess.Popen([str(target), *argv], close_fds=True)
+        subprocess.Popen([str(target), *argv], close_fds=True, env=env)
         os._exit(0)
-    os.execv(str(target), [str(target), *argv])
+    os.execve(str(target), [str(target), *argv], env)
 
 
 def update_executable(release: ReleaseInfo, progress: Optional[Callable[[int, int], None]] = None) -> Path:
@@ -303,6 +311,11 @@ def update_executable(release: ReleaseInfo, progress: Optional[Callable[[int, in
             f"{release.version} sur {release.page_url}"
         )
     target = Path(sys.executable).resolve()
+    if is_windows_quick_start():
+        raise UpdateError(
+            "Pour mettre à jour le paquet Windows de démarrage rapide, "
+            f"téléchargez et extrayez le ZIP complet depuis {release.page_url}."
+        )
     downloaded = download_and_verify(release, target.parent, progress)
     return install(downloaded, target)
 

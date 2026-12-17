@@ -3021,7 +3021,8 @@ class Backend(QObject):
             self.log(f"Nouvelle version disponible : {release.version}", "ok")
             self.emit("update_available", version=release.version, current=core.__version__,
                       notes=(release.notes or "")[:2000], page=release.page_url,
-                      installable=updater.is_frozen() and bool(release.asset_url),
+                      installable=updater.is_frozen() and not updater.is_windows_quick_start() and bool(release.asset_url),
+                      quick_start=updater.is_windows_quick_start(),
                       system=system.system_name(), asset=release.asset_name or "")
         elif kind == "update_progress":
             self.emit("update_progress", percent=payload)

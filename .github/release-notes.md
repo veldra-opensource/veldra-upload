@@ -1,3 +1,9 @@
+## Veldra Upload 2.5.5
+
+- La relance après une mise à jour autonome ouvre une nouvelle session PyInstaller et corrige l’erreur `_PYI_APPLICATION_HOME_DIR` sur Windows.
+- Le paquet Windows de démarrage rapide indique désormais de télécharger et d’extraire le ZIP complet depuis GitHub. Son exécutable et ses fichiers restent associés.
+- Le contrôle de publication Windows relance le bureau depuis le ZIP extrait et depuis l’exécutable autonome.
+
 ## Veldra Upload 2.5.4
 
 ### Mode guidé et dossiers NAS
