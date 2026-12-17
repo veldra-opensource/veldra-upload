@@ -300,7 +300,8 @@ def restart(target: Path, argv: list[str]) -> None:
 
         subprocess.Popen([str(target), *argv], close_fds=True, env=env)
         os._exit(0)
-    os.execve(str(target), [str(target), *argv], env)
+    else:
+        os.execve(str(target), [str(target), *argv], env)
 
 
 def update_executable(release: ReleaseInfo, progress: Optional[Callable[[int, int], None]] = None) -> Path:
