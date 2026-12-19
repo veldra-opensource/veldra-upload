@@ -157,17 +157,21 @@ test('un torrent déjà traité peut être envoyé au client depuis le mode guid
     assert.doesNotMatch(view, /data-seed-existing="2"/);
 });
 
-test('la publication affiche les propositions différentes même si un titre a été présélectionné', () => {
+test('la publication demande un titre uniquement si le choix manque ou a changé', () => {
     const ids = guide(`
         G.titles.set(3, "Titre accepté");
+        G.titles.set(5, "Original");
+        G.titles.set(6, "Ancienne proposition");
         guideTitleChoices([
             {id: 1, title: "Original", suggested: "Proposition"},
             {id: 2, title: "Identique", suggested: "Identique"},
             {id: 3, title: "Original", suggested: "Titre accepté"},
-            {id: 4, title: "Original", suggested: ""}
+            {id: 4, title: "Original", suggested: ""},
+            {id: 5, title: "Original", suggested: "Proposition"},
+            {id: 6, title: "Original", suggested: "Nouvelle proposition"}
         ]).map(row => row.id).join(",");
     `);
-    assert.equal(ids, "1,3");
+    assert.equal(ids, "1,6");
 });
 
 test('le partage avant publication est accessible à côté de Publier', () => {

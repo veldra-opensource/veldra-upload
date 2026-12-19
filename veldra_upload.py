@@ -1659,6 +1659,8 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             marker = f"S{parsed.season:02d}"
             if parsed.episode:
                 marker += f"E{parsed.episode:02d}"
+        elif item.meta and len(seasons := pack_seasons(item.meta)) == 1:
+            marker = f"S{next(iter(seasons)):02d}"
 
     def consensus(values: list[str]) -> str:
         known = [value for value in values if value]
@@ -1724,6 +1726,8 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     }
     codec = (re.sub(r"[._ -]", "", codec) or report_codec or item.detected_video_codec
              or video_codecs.get(attrs.norm(attributes.get("Codec vidéo", "")), ""))
+    if codec.casefold() == "hevc":
+        codec = "HEVC"
     depth = report_depth or token(r"\b(?:8|10|12)[._ -]?bits?\b")
     depth = re.sub(r"[._ -]", "", depth).lower()
     if depth.endswith("bit"):
@@ -1732,8 +1736,10 @@ def suggest_veldra_title(item: PreviewItem) -> str:
     if quality is None:
         quality = re.search(r"\b(?:Blu[._ -]?Ray|WEB[._ -]?(?:DL|Rip)|BDRip|HDTV|DVDRip|x26[45]|h26[45]|HEVC|AV1)\b", original, re.I)
     technical = original[quality.end():] if quality else ""
-    team_pattern = r"-([A-Za-z0-9][A-Za-z0-9_]*(?:\.[A-Za-z0-9][A-Za-z0-9_]*)*)$"
-    team = re.search(team_pattern, technical)
+    team_pattern = r"-([A-Za-z0-9][A-Za-z0-9_]*(?:\.[A-Za-z0-9][A-Za-z0-9_]*)*)"
+    team = re.search(team_pattern + "$", technical) or re.search(
+        team_pattern.replace("-", r"-[ \t]*", 1) + r"[ \t]+\([^()]+\)$", technical
+    )
     def is_technical_suffix(value: str) -> bool:
         return bool(re.fullmatch(
             r"(?:dl|rip|hd|remux|480p|576p|720p|1080[pi]|1440p|2160p|"
@@ -3415,7 +3421,9 @@ def send_item(
         item.extra.pop("tmdb_type", None)
         time.sleep(max(config.delay_seconds, 0))
         result = send_item(config, item, uploads, state, state_path)
-        result.label += " — TMDB : aucune fiche, description automatique"
+        note = "TMDB : aucune fiche trouvée au premier envoi, description automatique utilisée."
+        result.label += " — " + note
+        result.message = " ".join(filter(None, (result.message, note)))
         return result
 
     message = explain_error(status, response) if status >= 400 else ""
@@ -3493,7 +3501,7 @@ def _tmdb_summary(info: dict[str, Any]) -> str:
         title = info.get("title") or "?"
         year = f" ({info['year']})" if info.get("year") else ""
         images = info.get("images")
-        return f" — TMDB : {title}{year}" + (f", {images} image(s)" if images else "")
+        return f" — TMDB : {title}{year}" + (f", {images} image(s)" if images is not None else "")
     labels = {
         "not_found": "aucune fiche trouvée",
         "not_applicable": "sans objet pour cette catégorie",

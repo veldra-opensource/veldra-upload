@@ -588,6 +588,23 @@ class SuggestedTitleTests(unittest.TestCase):
                                 attribute_labels=["Résolution : 1080p"])
         self.assertEqual(core.suggest_veldra_title(item), "Cendrillon.1950.VFF.1080p.BluRay.x264-mickbef59")
 
+    def test_title_keeps_group_before_parenthesized_original_title(self):
+        item = core.PreviewItem(
+            Path("film.torrent"), category_slug="films",
+            title="Je suis une legende (2007) PROPER MULTi VFF 2160p 10bit 4KLight HDR BluRay x265 5.1 - QTZ (I Am Legend).mkv",
+        )
+        self.assertEqual(core.suggest_veldra_title(item),
+                         "Je.suis.une.legende.2007.PROPER.MULTi.VFF.2160p.BluRay.10bits.HDR.x265-QTZ")
+
+    def test_title_capitalizes_hevc_from_episode_names(self):
+        path = Path("Wolfblood.torrent")
+        meta = core.TorrentMeta(path, path.stem, "hash", 2, 2, True, None, multi_file=True, files=[
+            (("Wolfblood.S01E01.MULTi.1080p.WEB-DL.DDP.hevc.mkv",), 1),
+            (("Wolfblood.S02E01.MULTi.1080p.WEB-DL.DDP.hevc.mkv",), 1),
+        ])
+        item = core.PreviewItem(path, meta=meta, title=path.stem, category_slug="series")
+        self.assertEqual(core.suggest_veldra_title(item), "Wolfblood.MULTi.1080p.WEB-DL.DDP.HEVC")
+
     def test_title_separates_ac3_from_channel_layout(self):
         for audio in ("AC35.1", "AC3.5.1", "AC3 5.1"):
             with self.subTest(audio=audio):
@@ -619,6 +636,18 @@ class SuggestedTitleTests(unittest.TestCase):
         self.assertEqual(core.suggest_veldra_title(item), "LEGO.Masters.France.S05.FRENCH.1080p.WEB-DL")
         meta.files[1] = (("Autre.Serie.S05E02.FRENCH.1080p.WEB-DL.mkv",), 1)
         self.assertEqual(core.suggest_veldra_title(item), "")
+
+    def test_series_pack_title_uses_unique_season_from_nested_paths(self):
+        path = Path("Star Trek Strange New Worlds.torrent")
+        meta = core.TorrentMeta(path, path.stem, "hash", 2, 2, True, None, multi_file=True, files=[
+            (("S01", "Episode 1.mkv"), 1),
+            (("S01", "Episode 2.mkv"), 1),
+        ])
+        item = core.PreviewItem(path, meta=meta, title=path.stem, category_slug="series",
+                                attribute_labels=["Découpage : Pack en cours (auto, pack)"])
+        self.assertEqual(core.suggest_veldra_title(item), "Star.Trek.Strange.New.Worlds.S01")
+        meta.files[1] = (("S02", "Episode 2.mkv"), 1)
+        self.assertEqual(core.suggest_veldra_title(item), "Star.Trek.Strange.New.Worlds")
 
     def test_short_folder_with_video_release(self):
         meta = core.TorrentMeta(Path("Anaconda (2025).torrent"), "Anaconda (2025)", "hash", 100, 1, True, None,

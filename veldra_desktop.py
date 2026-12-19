@@ -2537,10 +2537,11 @@ class Backend(QObject):
                 result = core.send_item(self.config, item, state["uploads"], state, self.state_path)
                 if check_tmdb and result.counter in ("sent", "pending"):
                     response_tmdb = (result.response or {}).get("tmdb") or {}
-                    if isinstance(response_tmdb, dict) and response_tmdb.get("status") == "applied":
-                        result.message = (result.message + core._tmdb_summary(response_tmdb)).strip(" —")
-                    else:
-                        note = "Rattachement TMDB à vérifier sur la fiche Veldra."
+                    summary = core._tmdb_summary(response_tmdb).strip(" —") if isinstance(response_tmdb, dict) else ""
+                    if summary and summary not in result.message:
+                        result.message = " — ".join(filter(None, (result.message, summary)))
+                    elif not summary and "TMDB :" not in result.message:
+                        note = "TMDB : aucun statut renvoyé pour le dépôt accepté."
                         result.message = " ".join(filter(None, (result.message, note)))
                         result.label += " — " + note
                 counters[result.counter] = counters.get(result.counter, 0) + 1

@@ -2800,6 +2800,7 @@ function guideCreateHtml() {
                     <option value="${client.type}"${G.createMethod === client.type ? " selected" : ""}>${esc(client.types?.[client.type] || client.type)}</option>
                 </select>
             </label>` : ""}
+            ${G.sourceIsFile ? "" : `<label class="check"><input type="checkbox" id="g-create-whole"><span>Créer un seul .torrent pour tout le dossier (saisons incluses)</span></label>`}
             <button type="button" class="link" id="g-create-settings">Options avancées de création</button>
         </div>`;
 }
@@ -2896,16 +2897,17 @@ function guideReportHtml() {
                 ${Object.entries(Object.groupBy(items, guideGroup)).map(([group, members]) => `
                     <h3>${esc(group)} (${members.length})</h3>${members.map((row) => {
                     const details = [row.file, row.category, row.attrs, row.size, row.seed].filter(Boolean).join(" · ");
-                    const title = G.titles.get(row.id) || row.title;
+                    const title = guideConfirmedTitle(row) || row.title;
                     return `<div class="guide__q">
                         <div><b>${esc(title || row.file)}</b><small>${esc(details)}</small>
                             ${row.warning ? `<span>${esc(row.warning)}</span>` : ""}
                             ${row.tmdb_note ? `<small>${esc(row.tmdb_note)}</small>` : ""}
                             ${bucket === "ready" ? requestSelect(`g-request-${row.id}`, G.requests || [], row, G.requestChoices?.get(row.id)) : ""}
                             ${existingVersionsHtml(row.existing_versions, row.possible_duplicate)}
-                            ${bucket === "ready" && row.suggested && row.suggested !== row.title ? `
+                            ${bucket === "ready" && row.suggested ? `
                                 <small>Titre actuel · ${esc(row.title)}</small><small>Titre proposé · ${esc(row.suggested)}</small>
-                                <button type="button" class="link" data-title="${row.id}">${G.titles.has(row.id) ? "Garder le titre actuel" : "Utiliser le titre proposé"}</button>` : ""}
+                                ${row.suggested === row.title ? "<small>Le titre actuel correspond à la proposition Veldra.</small>"
+                                    : `<button type="button" class="link" data-title="${row.id}">${title === row.suggested ? "Garder le titre actuel" : "Utiliser le titre proposé"}</button>`}` : ""}
                         </div>
                         ${action ? `<div>${bucket === "ready" || row.category_error
                             ? `<button type="button" class="btn btn--ghost btn--sm" data-fix="${row.id}">${bucket === "fix" ? esc(guideQuestion(row)) : "Modifier"}</button>` : ""}
@@ -3024,8 +3026,13 @@ function guideNfo() {
     nfoModal({ source: row?.nfo_source || "" });
 }
 
+function guideConfirmedTitle(row) {
+    const choice = G.titles.get(row.id);
+    return choice === row.title || choice === row.suggested ? choice : undefined;
+}
+
 function guideTitleChoices(rows) {
-    return rows.filter((row) => row.suggested && row.suggested !== row.title);
+    return rows.filter((row) => row.suggested && row.suggested !== row.title && !guideConfirmedTitle(row));
 }
 
 function guidePublish() {
@@ -3079,7 +3086,7 @@ async function sendGuidedPublication(rows, titles, requestIds) {
     guideFoot(); guideWire();
     try {
         const selection = Object.fromEntries(rows.map((row) => [row.id, {
-            title: titles.get(row.id) || G.titles.get(row.id) || row.title,
+            title: titles.get(row.id) || guideConfirmedTitle(row) || row.title,
             request_id: requestIds.get(row.id),
         }]));
         const error = await call("publishGuided", JSON.stringify(selection));
@@ -3157,6 +3164,7 @@ function guideWire() {
     });
     on("#g-create", async (event) => {
         const button = event.currentTarget;
+        const whole = Boolean($("#g-create-whole")?.checked);
         const folder = G.sourceIsFile ? parentOf(G.source) : G.source;
         button.disabled = true;
         try {
@@ -3167,8 +3175,8 @@ function guideWire() {
                 return;
             }
             const entries = data.entries || [];
-            const each = !G.sourceIsFile && shouldCreateSeparately(entries);
-            const movie = G.sourceIsFile || each ? "" : suggestedMovieFile(entries);
+            const each = !whole && !G.sourceIsFile && shouldCreateSeparately(entries);
+            const movie = whole || G.sourceIsFile || each ? "" : suggestedMovieFile(entries);
             const source = movie || G.source;
             const output = G.sourceIsFile ? parentOf(source) : folder;
             const method = isRemote(source) ? ($("#g-create-method")?.value || "seedbox") : "local";
@@ -3245,8 +3253,8 @@ function guideWire() {
     }; });
     $$("#g-main [data-title]").forEach((b) => { b.onclick = () => {
         const id = Number(b.dataset.title);
-        if (G.titles.has(id)) G.titles.delete(id);
-        else G.titles.set(id, ui.rows.get(id).suggested);
+        const row = ui.rows.get(id);
+        G.titles.set(id, guideConfirmedTitle(row) === row.suggested ? row.title : row.suggested);
         renderGuide();
     }; });
 }
