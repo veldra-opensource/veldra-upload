@@ -1,3 +1,11 @@
+## Veldra Upload 2.5.6
+
+- Les titres de packs reprennent la saison lorsqu’une seule saison est identifiable dans les chemins des vidéos, y compris pour un pack en cours.
+- Le titre proposé écrit `HEVC` en majuscules et conserve le groupe de release lorsqu’il précède un titre alternatif entre parenthèses, par exemple `- QTZ (I Am Legend)`.
+- Le mode guidé réutilise le choix du titre effectué à l’étape Préparer. Le titre d’origine est conservé lorsque la proposition est identique.
+- Une option permet de créer un seul torrent pour tout un dossier, saisons incluses.
+- Le journal et le CSV distinguent une fiche TMDB introuvable, une fiche associée avec zéro image et un dépôt dont le site ne renvoie aucun statut TMDB.
+
 ## Veldra Upload 2.5.5
 
 - La relance après une mise à jour autonome ouvre une nouvelle session PyInstaller et corrige l’erreur `_PYI_APPLICATION_HOME_DIR` sur Windows.
