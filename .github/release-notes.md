@@ -1,3 +1,9 @@
+## Veldra Upload 2.5.7
+
+- Le bilan distingue les doublons du compte des nouveaux dépôts et affiche la fiche existante.
+- La grille de préparation signale les places déjà occupées par une version en ligne ou en attente. Un refus de place laisse le lot continuer.
+- L’analyse guidée peut ajouter le marqueur Dolby Vision (DV) au titre proposé lorsque la piste vidéo le confirme.
+
 ## Veldra Upload 2.5.6
 
 - Les titres de packs reprennent la saison lorsqu’une seule saison est identifiable dans les chemins des vidéos, y compris pour un pack en cours.

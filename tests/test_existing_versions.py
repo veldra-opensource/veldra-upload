@@ -53,3 +53,20 @@ class ExistingVersionsTests(unittest.TestCase):
         self.assertFalse(core.matching_version(self.attributes, version, "tv", "Serie.1080p"))
         self.assertTrue(core.matching_version(self.attributes, version, "movie", "Film.1080p"))
         self.assertFalse(core.matching_version({**self.attributes, "source": ["other"]}, version, "movie", "Film.1080p"))
+
+    def test_place_ignores_video_codec_and_dynamic_range(self):
+        version = {"title": "Film", "status": "pending", "attributes": {
+            **self.attributes, "codec-video": ["hevc"], "dynamique": ["hdr"]}}
+        prepared = {**self.attributes, "codec-video": ["avc"], "dynamique": ["sdr"]}
+        self.assertTrue(core.matching_version(prepared, version, "movie", "Film"))
+        self.assertFalse(core.matching_version(prepared, {**version, "status": "removed"}, "movie", "Film"))
+        self.assertFalse(core.matching_version({**prepared, "resolution": []}, version, "movie", "Film"))
+
+    def test_multi_overlaps_only_known_languages(self):
+        version = {"title": "Film.MULTi.VFF", "status": "active", "attributes": {
+            **self.attributes, "langue-audio": ["multi"]}}
+        self.assertTrue(core.matching_version({**self.attributes, "langue-audio": ["vff"]}, version, "movie", "Film"))
+        self.assertFalse(core.matching_version({**self.attributes, "langue-audio": ["vfq"]}, version, "movie", "Film"))
+        self.assertTrue(core.matching_version({**self.attributes, "langue-audio": ["multi"]},
+            {**version, "title": "Film.VFF", "attributes": {**self.attributes, "langue-audio": ["vff"]}},
+            "movie", "Film.MULTi.TRUEFRENCH"))

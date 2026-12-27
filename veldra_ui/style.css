@@ -734,3 +734,11 @@ body.on-guide .menu { top: calc(var(--titlebar) + 46px); bottom: auto; left: aut
 .guide__message, .guide__q div { overflow-wrap: anywhere; }
 .guide__message { white-space: pre-wrap; }
 .guide__q small { white-space: normal; }
+
+.place-grid { overflow-x: auto; }
+.place-grid table { border-collapse: separate; border-spacing: 4px; width: 100%; }
+.place-grid th, .place-grid td { padding: 8px; text-align: left; vertical-align: top; }
+.place-grid td { border: 1px solid currentColor; border-radius: 4px; }
+.place-grid td.place-grid__selected { outline: 2px solid #5685ef; }
+.place-grid td.place-grid__taken { outline-color: #e34757; }
+.place-grid td strong { display: block; }

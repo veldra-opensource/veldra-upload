@@ -433,7 +433,7 @@ function modeLine() {
 
 function rowBucket(row) {
     if (row.status === "sent") return "done";
-    if (row.status === "ok") return "ready";
+    if (row.status === "ok" && !row.place_taken) return "ready";
     return "fix";
 }
 
@@ -493,7 +493,7 @@ async function selectRow(id) {
     const tags = [d.row.category || "sans catégorie", d.row.private ? "privé" : "public", d.row.size, d.row.manual ? "corrigé à la main" : ""].filter(Boolean);
     $("#sheet-body").innerHTML = `
         ${d.error ? `<div class="err">${esc(d.error)}</div>` : ""}
-        ${d.row.status === "sent" || d.row.status === "failed" ? `<div class="${d.row.status === "failed" ? "err" : "pill"}">${esc(d.row.warning)}</div>` : ""}
+        ${["sent", "failed", "refused", "blocked", "own_duplicate"].includes(d.row.status) ? `<div class="${d.row.status !== "sent" ? "err" : "pill"}">${esc(d.row.warning)}</div>` : ""}
         <div class="tag-line">${tags.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>
         ${d.lines.length ? `<ul>${d.lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}
         ${d.row.editable ? `<button type="button" class="btn btn--ghost" id="sheet-content">Voir les ${d.row.files} fichiers du torrent</button>` : ""}
@@ -529,6 +529,7 @@ async function editRow(id, question = "") {
             <label class="field"><span class="field__label">Titre</span><input class="input" id="e-title" value="${esc(data.title)}"></label>
             <label class="field"><span class="field__label">Catégorie</span><select class="input" id="e-cat">${catOptions}</select></label>
             <div class="groups" id="e-groups"></div>
+            ${S.tmdb_mode !== "off" ? `<button type="button" class="link" id="e-tmdb-search">Choisir la fiche TMDB</button>` : ""}
             ${guided && S.tmdb_mode !== "off" ? `<details id="e-tmdb-details">
                 <summary>Choisir la fiche TMDB (facultatif)</summary>
                 <label class="field"><span class="field__label">Identifiant numérique de la fiche TMDB</span>
@@ -560,6 +561,8 @@ async function editRow(id, question = "") {
         ],
     });
     m.dataset.editRow = String(id);
+    const tmdbSearch = $("#e-tmdb-search", m);
+    if (tmdbSearch) tmdbSearch.onclick = () => chooseGuideTmdb(id);
     let audioEdited = false;
     const audioGroup = (group) => group.slug === 'langue-audio' || group.label === 'Langue audio';
     const renderGroups = () => {
@@ -749,18 +752,38 @@ async function chooseGuideTmdb(id) {
 
 /* ------------------------------------------------------------- Publication */
 
-function existingVersionsHtml(versions, duplicate = false) {
+function existingVersionsHtml(versions, row = {}) {
     if (!Array.isArray(versions)) return "";
-    const groups = ["resolution", "source", "codec-video", "codec-audio", "dynamique", "langue-audio"];
+    const place = row.place || {};
+    const occupied = versions.filter(version => ["active", "pending"].includes(version.status));
+    const axis = (group) => {
+        const labels = new Map((place[group] || []).map(value => [value, value]));
+        for (const version of occupied) {
+            (version.attributes?.[group] || []).forEach((value, i) => {
+                labels.set(value, version.labels?.[group]?.[i] || value);
+            });
+        }
+        return [...labels];
+    };
+    const resolutions = axis("resolution");
+    const sources = axis("source");
+    const conflict = row.place_taken;
     return `<section class="field">
-        <strong>Déjà sur Veldra (${versions.length})</strong>
-        ${duplicate ? '<p class="warn" role="status">Une version aux mêmes caractéristiques existe déjà. Vous pouvez quand même publier.</p>' : ""}
-        ${versions.length ? `<ul class="facts">${versions.map((version) => {
-            const tags = groups.flatMap((group) => Array.isArray(version.labels?.[group]) ? version.labels[group] : []);
-            return `<li><strong>${esc(String(version.title ?? ""))}</strong>
-                <div>${version.status === "active" ? "En ligne" : "En attente"} · ${humanSize(Number(version.size_bytes) || 0)} · ${Number(version.seeders) || 0} seeder(s)</div>
-                <div class="chips">${tags.map((tag) => `<span class="chip">${esc(String(tag))}</span>`).join("")}</div></li>`;
-        }).join("")}</ul>` : "<p>Aucune version de cette œuvre sur Veldra</p>"}
+        <strong>Grille des places</strong>
+        ${conflict ? `<p class="warn" role="status">Place prise : ${esc(conflict.title)} (fiche n° ${esc(String(conflict.id))})</p>` : ""}
+        ${resolutions.length && sources.length ? `<div class="place-grid"><table>
+            <thead><tr><th scope="col">Résolution</th>${sources.map(([, label]) => `<th scope="col">${esc(label)}</th>`).join("")}</tr></thead>
+            <tbody>${resolutions.map(([resolution, label]) => `<tr><th scope="row">${esc(label)}</th>${sources.map(([source]) => {
+                const entries = occupied.filter(v => v.attributes?.resolution?.includes(resolution) && v.attributes?.source?.includes(source));
+                const selected = place.resolution?.includes(resolution) && place.source?.includes(source);
+                return `<td class="${selected ? conflict ? "place-grid__selected place-grid__taken" : "place-grid__selected" : ""}">
+                    ${selected ? "<strong>Votre place</strong>" : ""}
+                    ${entries.length ? entries.map(v => `<div>${esc(v.labels?.["langue-audio"]?.join(", ") || v.attributes?.["langue-audio"]?.join(", ") || "Langue inconnue")}
+                        · ${humanSize(Number(v.size_bytes) || 0)} · ${Number(v.seeders) || 0} seeder(s)
+                        ${v.status === "pending" ? " · En attente" : ""}</div>`).join("") : "Libre"}
+                </td>`;
+            }).join("")}</tr>`).join("")}</tbody>
+        </table></div>` : "<p>Renseignez la résolution et la source pour situer cette version.</p>"}
     </section>`;
 }
 
@@ -816,7 +839,7 @@ async function publish() {
         alertModal("Aperçu indisponible", "L’application n’a pas pu préparer l’aperçu de publication. Consultez le journal.");
         return;
     }
-    if (!p.to_send) {
+    if (!p.to_send && !p.drafts.length) {
         alertModal("Rien à publier", "Aucun fichier valide à publier" + (p.already ? ` (${p.already} déjà traité(s) d'après state.json).` : "."));
         return;
     }
@@ -843,7 +866,9 @@ async function publish() {
             <button type="button" class="btn btn--ghost" id="publish-content">Vérifier les fichiers inclus avant publication</button>
             ${p.drafts.map((draft) => `
                 <div class="field">
-                    ${existingVersionsHtml(draft.existing_versions, draft.possible_duplicate)}
+                    ${existingVersionsHtml(draft.existing_versions, draft)}
+                    ${draft.place_taken ? `<label class="check"><input type="checkbox" disabled> Envoyer cette version</label><button type="button" class="link" data-place-edit="${draft.id}">Modifier les attributs</button>` : ""}
+                    ${S.tmdb_mode !== "off" && ["films", "series"].includes(draft.category) ? `<button type="button" class="link" data-place-tmdb="${draft.id}">Choisir la fiche TMDB</button>` : ""}
                     ${draft.category ? `<span class="field__help">Catégorie · ${esc(draft.category)}</span>` : ""}
                     ${requestSelect(`publish-request-${draft.id}`, requests, draft)}
                     <label class="field__label" for="publish-title-${draft.id}">Titre sur Veldra · ${esc(draft.file)}</label>
@@ -867,7 +892,7 @@ async function publish() {
         actions: [["Annuler"], [`Publier ${p.to_send} torrent${p.to_send > 1 ? "s" : ""}`, async () => {
             const button = $(".btn--primary", m);
             button.disabled = true;
-            const drafts = Object.fromEntries($$("[data-title-id]", m).map((input) => {
+            const drafts = Object.fromEntries($("[data-title-id]", m).filter(input => !p.drafts.find(draft => String(draft.id) === input.dataset.titleId)?.place_taken).map((input) => {
                 const id = input.dataset.titleId;
                 return [id, {
                     title: input.value,
@@ -887,6 +912,9 @@ async function publish() {
             return false;
         }, "primary"]],
     });
+    if (!p.to_send) $(".btn--primary", m).disabled = true;
+    $("[data-place-edit]", m).forEach(button => { button.onclick = () => { closeModal(m); editRow(Number(button.dataset.placeEdit)); }; });
+    $("[data-place-tmdb]", m).forEach(button => { button.onclick = () => { closeModal(m); chooseGuideTmdb(Number(button.dataset.placeTmdb)); }; });
     $("#publish-content", m).onclick = () => torrentContentsModal(p.drafts.map(d => d.id));
     $$("[data-suggest-id]", m).forEach((button) => {
         button.onclick = () => {
@@ -1105,7 +1133,7 @@ function createModal({ source = "", each = false, output = "", integral = false 
             piece_size_mib: method === "rutorrent" ? $("#c-piece-size", m).value : "auto",
             private: $("#c-private").checked, without_announce: withoutAnnounce, announce: $("#c-announce").value.trim(),
         };
-        if (ui.screen === "guide" && isRemote(options.source)) options.guided_scan = scanOptions();
+        if (ui.screen === "guide" && isRemote(options.source)) options.guided_scan = { ...scanOptions(), pack_kind: "", visibility: "all" };
         if (withoutAnnounce) { send("createStart", JSON.stringify(options)); return; }
         const button = $(".btn--primary", m);
         button.disabled = true;
@@ -1347,7 +1375,8 @@ function clientModal(onlyId, typeImpose, submittedIds, configureOnly = false, be
             <span class="inline-pick"><input class="input" id="k-folder" value="${esc(data)}" spellcheck="false"><button type="button" class="btn btn--ghost btn--sm" id="k-pick">Ce PC…</button><button type="button" class="btn btn--ghost btn--sm" id="k-remote">${icon("server")}Seedbox…</button></span>
             <span class="field__help">Exemple : si les épisodes sont dans D:\\Séries\\Friends, choisissez D:\\Séries. Pour un torrent avec un seul fichier, choisissez le dossier qui contient ce fichier. Utilisez le chemin accessible au client Windows ou à la seedbox.</span></label>
         <label class="check"><input type="checkbox" id="k-remember"${c.remember ? " checked" : ""}><span>Mémoriser cette connexion <em>${esc(S.storage)}</em></span></label>
-        <div id="k-progress" hidden><div class="bigbar"><i id="k-bar"></i></div><p id="k-text" style="margin-top:8px"></p></div>`,
+        <div id="k-progress" hidden><div class="bigbar"><i id="k-bar"></i></div><p id="k-text" role="status" style="margin-top:8px">Envoi au client BitTorrent…</p>
+        <p>Veldra attend la réponse du client, notamment pendant la vérification des fichiers. Pour suivre la progression, ouvre ton client BitTorrent.</p></div>`,
         actions: [
             ...(c.address ? [["Oublier la connexion", () => { send("clientForget"); }, "ghost left"]] : []),
             ["Fermer"],
@@ -2509,7 +2538,7 @@ function guideQuestions() {
 
 function guideBucket(row) {
     if (row.status === "sent") return "done";
-    if (ui.status.already?.includes(row.id)) return "already";
+    if (row.status === "own_duplicate" || ui.status.already?.includes(row.id)) return "already";
     if (!row.editable || G.excluded.has(row.id)) return "ignored";
     return rowBucket(row);
 }
@@ -2538,6 +2567,7 @@ function guideEvent(e) {
     case "scan_started":
         ui.rows.clear(); ui.order = [];
         ui.status.already = [];
+        ui.status.already_published = [];
         G.sourceIsFile = false;
         G.titles.clear(); G.excluded.clear();
         G.requestChoices = new Map();
@@ -2572,6 +2602,12 @@ function guideEvent(e) {
                     `Vérifiez que le fichier .torrent est toujours dans ${displayPath(output)}.`);
                 return true;
             }
+        }
+        if (ui.order.length === 0 && (e.cancelled || e.total > 0)) {
+            guideError(e.cancelled ? "Analyse arrêtée" : "Aucun torrent retenu",
+                e.cancelled ? "Relancez l’analyse pour reprendre la préparation."
+                    : "Vérifiez les filtres dans les réglages de l’analyse et choisissez le dossier qui contient les fichiers .torrent.");
+            return true;
         }
         // Aucun .torrent : le dossier contient sans doute les médias eux-mêmes.
         // On propose de les créer plutôt que d'annoncer un échec.
@@ -2635,7 +2671,7 @@ function guideEvent(e) {
             G.progress = 0;
             G.label = "Ouverture du torrent créé…";
             renderGuide();
-            if (!e.auto_scan && !startScan(e.output, { data_dir: e.data_parent || e.output, created_files: e.files || [], recursive: false, limit: 0 })) {
+            if (!e.auto_scan && !startScan(e.output, { data_dir: e.data_parent || e.output, created_files: e.files || [], recursive: false, limit: 0, visibility: "all" })) {
                 G.createdScan = "";
                 guideError("Torrent créé, analyse indisponible",
                     `Le torrent est dans ${displayPath(e.output)}. Ouvrez-le pour reprendre la préparation.`);
@@ -2669,7 +2705,8 @@ function guideEvent(e) {
     case "status": {
         // Laissé passer : le bureau tient ses propres boutons à jour, pour
         // qu'un passage en mode expert ne trouve pas un écran figé.
-        const changedAlready = (ui.status.already || []).join(",") !== (e.already || []).join(",");
+        const changedAlready = ["already", "already_published"].some(key =>
+            (ui.status[key] || []).join(",") !== (e[key] || []).join(","));
         ui.status = e;
         if (G.phase === "report") {
             if (changedAlready) renderGuide();
@@ -2879,7 +2916,7 @@ function guideReportHtml() {
             ${ignored.map((row) => `<div class="guide__q"><div><b>${esc(row.file)}</b><small>${esc(
                 guideBucket(row) === "already" ? "Déjà traité" : row.editable ? "Groupe écarté pour cet envoi" : row.warning || "Fichier illisible"
             )}</small></div>
-                ${guideBucket(row) === "already" && row.editable ? `<button type="button" class="btn btn--ghost btn--sm" data-seed-existing="${row.id}">Envoyer au client BitTorrent</button>` : ""}
+                ${guideBucket(row) === "already" && row.editable && ui.status.already_published?.includes(row.id) ? `<button type="button" class="btn btn--ghost btn--sm" data-seed-existing="${row.id}">Envoyer au client BitTorrent</button>` : ""}
             </div>`).join("")}</details>` : ""}
         <div class="guide__row">${[...new Set(rows.filter((row) => row.editable).map(guideGroup))].map((group) => {
             const members = rows.filter((row) => guideGroup(row) === group &&
@@ -2903,13 +2940,13 @@ function guideReportHtml() {
                             ${row.warning ? `<span>${esc(row.warning)}</span>` : ""}
                             ${row.tmdb_note ? `<small>${esc(row.tmdb_note)}</small>` : ""}
                             ${bucket === "ready" ? requestSelect(`g-request-${row.id}`, G.requests || [], row, G.requestChoices?.get(row.id)) : ""}
-                            ${existingVersionsHtml(row.existing_versions, row.possible_duplicate)}
+                            ${existingVersionsHtml(row.existing_versions, row)}
                             ${bucket === "ready" && row.suggested ? `
                                 <small>Titre actuel · ${esc(row.title)}</small><small>Titre proposé · ${esc(row.suggested)}</small>
                                 ${row.suggested === row.title ? "<small>Le titre actuel correspond à la proposition Veldra.</small>"
                                     : `<button type="button" class="link" data-title="${row.id}">${title === row.suggested ? "Garder le titre actuel" : "Utiliser le titre proposé"}</button>`}` : ""}
                         </div>
-                        ${action ? `<div>${bucket === "ready" || row.category_error
+                        ${action ? `<div>${bucket === "ready" || row.category_error || row.place_taken
                             ? `<button type="button" class="btn btn--ghost btn--sm" data-fix="${row.id}">${bucket === "fix" ? esc(guideQuestion(row)) : "Modifier"}</button>` : ""}
                             ${S.tmdb_mode !== "off" && ["films", "series"].includes(row.category) ?
                                 `<button type="button" class="link" data-tmdb="${row.id}">Choisir la fiche TMDB</button>` : ""}</div>` : ""}
@@ -2931,6 +2968,7 @@ function guideDoneHtml() {
     return `<div>
             <h1 class="guide__title">${e.stopped ? "Publication arrêtée" : "Bilan de la publication"}</h1>
             <p class="guide__lead">${esc(e.summary || "Aucun envoi confirmé.")}</p>
+            ${e.own_duplicates?.length ? `<ul class="facts">${e.own_duplicates.map(label => `<li>${esc(label)}</li>`).join("")}</ul>` : ""}
             ${e.fulfilled_request ? `<p>${requestFulfilment}</p>` : ""}
             ${e.submitted_ids?.length && seed ? `<p class="guide__lead">${esc(seed)}</p>` : ""}
             ${e.submitted_ids?.length ? '<p class="guide__hint">Si la publication est en attente, le tracker doit voir votre compte en seed avant que le staff puisse la valider. La première annonce peut prendre un moment.</p>' : ""}
@@ -2969,6 +3007,10 @@ function guideFoot() {
         foot.innerHTML = `<button type="button" class="btn btn--primary" id="g-back">Retour</button>
             <button type="button" class="btn btn--ghost" id="g-other">Changer de dossier</button>
             <button type="button" class="link" id="g-options">Réglages de l’analyse</button>
+            <span class="grow"></span><button type="button" class="link" id="g-journal">Journal</button>`;
+    } else if (ui.status.tool === "client" && (G.phase === "report" || G.phase === "done")) {
+        foot.innerHTML = `<span class="guide__hint" role="status"><span class="spinner" aria-hidden="true"></span>
+            Envoi et vérification dans le client BitTorrent en cours. Les gros torrents peuvent prendre plusieurs minutes.</span>
             <span class="grow"></span><button type="button" class="link" id="g-journal">Journal</button>`;
     } else if (G.phase === "done") {
         const submitted = G.summary?.submitted_ids?.length;
@@ -3187,7 +3229,7 @@ function guideWire() {
             const expected_torrent = G.sourceIsFile || movie ? source.split(/[\\/]/).pop() + ".torrent" : "";
             startGuideCreate({
                 method, source, output, each, expected_torrent, private: true,
-                guided_scan: expected_torrent ? undefined : scanOptions(),
+                guided_scan: expected_torrent ? undefined : { ...scanOptions(), pack_kind: "", visibility: "all" },
             });
         } finally {
             button.disabled = false;

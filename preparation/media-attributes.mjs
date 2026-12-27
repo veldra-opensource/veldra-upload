@@ -45,6 +45,10 @@ function resolution(video, names) {
   return tier === 2160 ? '4K / 2160p' : tier + 'p';
 }
 
+export function hasDolbyVision(stream) {
+  return (stream.side_data_list || []).some(entry => entry.side_data_type === 'DOVI configuration record');
+}
+
 export function detectMediaAttributes(info, source, names = []) {
   const video = info.streams.filter(stream => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
   const audio = info.streams.filter(stream => stream.codec_type === 'audio');
@@ -57,7 +61,8 @@ export function detectMediaAttributes(info, source, names = []) {
     'langue-audio': audioEdition(audio, subtitles),
     'sous-titres': subtitles.flatMap(stream => [languages[trackLanguage(stream)],
       stream.disposition?.forced ? 'Forcés' : undefined]),
-    dynamique: video.length === 1 && video[0].color_transfer === 'arib-std-b67' ? ['HLG'] : []
+    dynamique: video.length !== 1 ? [] : hasDolbyVision(video[0]) ? ['Dolby Vision']
+      : video[0].color_transfer === 'arib-std-b67' ? ['HLG'] : []
   };
   return Object.fromEntries(Object.entries(values).map(([field, options]) =>
     [field, [...new Set(options.filter(Boolean))]]));

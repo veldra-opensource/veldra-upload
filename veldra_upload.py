@@ -76,7 +76,7 @@ import veldra_tmdb as tmdb
 # Constantes
 # ---------------------------------------------------------------------------
 
-__version__ = "2.5.6"
+__version__ = "2.5.7"
 
 USER_AGENT = f"VeldraUpload/{__version__} (+client API Veldra)"
 
@@ -620,12 +620,6 @@ def _read_pieces(info: dict[bytes, Any], total_size: int) -> tuple[int, int]:
     return piece_length, piece_count
 
 
-def mask_announce(url: str) -> str:
-    """Masque la clé personnelle d'une adresse d'annonce (passkey, chemin)."""
-    masked = re.sub(r"(?i)((?:passkey|pk|key|token|authkey|torrent_pass)=)[^&]+", r"\1…", url)
-    return re.sub(r"/[0-9a-fA-F]{24,}(?=/|$)", "/…", masked)
-
-
 def _is_http_url(url: str) -> bool:
     try:
         parts = urlparse(url)
@@ -917,7 +911,7 @@ def api_get_json(config: Config, path: str) -> Any:
         raise SystemExit(f"Réponse JSON invalide pour {path} : {exc}") from exc
 
 
-VERSION_GROUPS = ("resolution", "source", "codec-video", "dynamique", "langue-audio")
+VERSION_GROUPS = ("resolution", "source", "langue-audio")
 REQUEST_CLOSED = "La demande choisie n'est plus ouverte"
 REQUEST_FULFILMENT = "La demande sera remplie et la prime versée quand votre torrent sera mis en ligne par le staff."
 
@@ -954,16 +948,32 @@ def existing_versions(config: Config, tmdb_id: Any, tmdb_type: str) -> Optional[
     return [version for version in versions if isinstance(version, dict)] if isinstance(versions, list) else None
 
 
+def place_languages(values, title):
+    aliases = {"truefrench": "vff", "vff-france": "vff", "vfq-quebec": "vfq"}
+    result = {aliases.get(value.casefold(), value.casefold()) for value in values}
+    if "multi" in result:
+        for value in re.findall(r"(?<![a-z0-9])(?:truefrench|vff|vfq|vfi|vof|vostfr|vo|french)(?![a-z0-9])", title.casefold()):
+            result.add(aliases.get(value, value))
+    return result
+
+
 def matching_version(prepared: dict, version: dict, tmdb_type: str, title: str) -> bool:
     attributes = version.get("attributes")
-    if not isinstance(attributes, dict):
+    if version.get("status", "active") not in {"active", "pending"} or not isinstance(attributes, dict):
         return False
     for group in VERSION_GROUPS:
         values = attributes.get(group)
         if not prepared.get(group) or not isinstance(values, list) or not all(isinstance(value, str) for value in values):
             return False
-        if set(prepared[group]) != set(values):
+        if group == "langue-audio":
+            if not place_languages(prepared[group], title) & place_languages(values, str(version.get("title") or "")):
+                return False
+        elif set(prepared[group]) != set(values):
             return False
+    return same_place_scope(tmdb_type, title, str(version.get("title") or ""))
+
+
+def same_place_scope(tmdb_type: str, title: str, other: str) -> bool:
     if tmdb_type != "tv":
         return True
 
@@ -976,7 +986,7 @@ def matching_version(prepared: dict, version: dict, tmdb_type: str, title: str) 
         return (parsed.season, parsed.episode) if parsed.season else None
 
     target = scope(title)
-    return target is not None and target == scope(str(version.get("title") or ""))
+    return target is not None and target == scope(other)
 
 
 def _multipart(
@@ -1784,6 +1794,10 @@ def suggest_veldra_title(item: PreviewItem) -> str:
             technical_tags.append(next(iter(known_audio)))
     if re.search(r"(?im)^Vidéo[ \t]*:[^\r\n]*·[ \t]*SDR[ \t]*(?:·|$)", report):
         technical_tags = [tag for tag in technical_tags if not tag.startswith("HDR") and tag != "DV"]
+    if "DV" not in technical_tags and re.search(
+        r"(?im)^Vidéo[ \t]*:[^\r\n]*·[ \t]*Dolby Vision[ \t]*(?:·|$)", report
+    ):
+        technical_tags.insert(0, "DV")
     if not team and pack_names:
         common_team = consensus([match[1] if (re.search(r"\b(?:x26[45]|h[._ -]?26[45]|AV1|HEVC|AVC|BDRip|BluRay|WEB[._ -]?DL|WEBRip|HDTV|DVDRip)\b", name, re.I) and (match := re.search(r"-([A-Za-z0-9][A-Za-z0-9_]*)$", name))) else "" for name in pack_names])
         if is_technical_suffix(common_team):
@@ -3197,6 +3211,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "pending": 0,
         "probable": 0,
         "duplicate": 0,
+        "own_duplicate": 0,
+        "refused": 0,
         "failed": 0,
         "invalid": 0,
         "filtered": 0,
@@ -3241,6 +3257,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"  en attente de validation  : {counters['pending']}")
     print(f"  probablement publiés      : {counters['probable']}  (doublon après erreur serveur)")
     print(f"  doublons                  : {counters['duplicate']}")
+    print(f"  places refusées            : {counters['refused']}")
+    print(f"  doublons de ce compte     : {counters['own_duplicate']}")
     print(f"  filtrés (public/privé)    : {counters['filtered']}")
     print(f"  format torrent invalide   : {counters['invalid']}")
     print(f"  ignorés                   : {counters['skipped']}")
@@ -3253,7 +3271,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 130
     if stopped:
         return 1
-    return 0 if counters["failed"] == 0 and counters["invalid"] == 0 else 1
+    return 0 if counters["failed"] == 0 and counters["invalid"] == 0 and counters["refused"] == 0 else 1
 
 
 def _process_item(
@@ -3453,17 +3471,28 @@ def send_item(
         return SendResult(counter, state_status, f"✓ {label}{suffix}", report_message,
                           torrent_id, status, response)
 
-    if status == 409 and _existing_is_own(response):
-        # Le site reconnaît un envoi précédent du même compte : réussi.
-        existing = response.get("existing") or {}
-        torrent_id = existing.get("id", "")
-        state_status = str(existing.get("status") or "active")
-        remember(state_status, torrent_id)
-        return SendResult("pending" if state_status == "pending" else "sent", state_status,
-                          f"✓ déjà publié par ce compte (id {torrent_id}, {state_status})",
-                          "déjà publié par ce compte", torrent_id, status, response)
+    if status == 409 and response.get("error") == "version_existante":
+        message = str(response.get("message") or message)
+        message, torrent_id = _describe_existing(message, response)
+        remember("version_existante", torrent_id)
+        return SendResult("refused", "version_existante", f"✗ {message}",
+                          message, torrent_id, status, response, paused=False)
 
-    if status == 409 and uncertain:
+    if status == 409 and _existing_is_own(response):
+        existing = response["existing"]
+        torrent_id, existing_title = _existing_details(response)
+        state_status = str(existing.get("status") or "active")
+        remember(state_status, existing.get("id", ""))
+        details = " · ".join(filter(None, (f"fiche n° {torrent_id}" if torrent_id else "", existing_title)))
+        label = "Doublon de ce compte" + (f" : {details}" if details else "")
+        return SendResult("own_duplicate", "own_duplicate", label, label, torrent_id, status, response, paused=False)
+
+    existing = response.get("existing")
+    explicitly_other_account = (
+        response.get("error") == "torrent_en_double"
+        and isinstance(existing, dict) and existing.get("is_own") is False
+    )
+    if status == 409 and uncertain and not explicitly_other_account:
         # Une tentative précédente a reçu une erreur serveur ou n'a pas eu de
         # réponse : le serveur l'a très probablement enregistrée, et c'est notre
         # propre envoi qu'il signale en doublon. Ce n'est pas un doublon préexistant.
@@ -3474,9 +3503,16 @@ def send_item(
                           "", status, response)
 
     if status == 409:
-        remember("duplicate")
-        return SendResult("duplicate", "duplicate", "= doublon : ce torrent existe déjà (info_hash identique)",
-                          message, "", status, response)
+        label = "= doublon"
+        torrent_id = ""
+        if response.get("error") == "torrent_en_double":
+            message, torrent_id = _describe_existing(str(response.get("message") or message), response)
+            _, title = _existing_details(response)
+            details = [f"fiche n° {torrent_id}" if torrent_id else "", title]
+            if any(details):
+                label += " : " + " · ".join(filter(None, details))
+        remember("duplicate", torrent_id)
+        return SendResult("duplicate", "duplicate", label, message, torrent_id, status, response)
 
     if uncertain and status in RETRYABLE_STATUS:
         message += " — l'envoi a peut-être abouti : vérifiez sur le site"
@@ -3509,6 +3545,27 @@ def _tmdb_summary(info: dict[str, Any]) -> str:
         "unavailable": "TMDB indisponible côté site",
     }
     return f" — TMDB : {labels.get(status, status)}"
+
+
+def _existing_details(response: dict[str, Any]) -> tuple[str, str]:
+    existing = response.get("existing")
+    if not isinstance(existing, dict):
+        return "", ""
+    raw_id = existing.get("id")
+    torrent_id = str(raw_id) if type(raw_id) in (str, int) and str(raw_id).isdecimal() else ""
+    raw_title = existing.get("title")
+    title = raw_title.strip() if isinstance(raw_title, str) else ""
+    return torrent_id, title
+
+
+def _describe_existing(message: str, response: dict[str, Any]) -> tuple[str, str]:
+    torrent_id, title = _existing_details(response)
+    details = []
+    if torrent_id and not re.search(rf"(?<!\d){re.escape(torrent_id)}(?!\d)", message):
+        details.append(f"fiche n° {torrent_id}")
+    if title and title.casefold() not in message.casefold():
+        details.append(title)
+    return " — ".join(filter(None, (message, " · ".join(details)))), torrent_id
 
 
 def _existing_is_own(response: dict[str, Any]) -> bool:

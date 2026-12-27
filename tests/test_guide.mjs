@@ -147,7 +147,10 @@ test('le bilan propose l’envoi même avec un client configuré et sans seedbox
 
 test('un torrent déjà traité peut être envoyé au client depuis le mode guidé', () => {
     const view = guide(`
-        ui.status.already = [1];
+        ui.status.already = [1, 2];
+        ui.status.already_published = [1];
+        ui.rows.set(2, {id: 2, title: "Refus enregistré", editable: true, status: "ok"});
+        ui.order.push(2);
         ui.order.push(1, 2);
         ui.rows.set(1, { id: 1, file: "Avatar.torrent", editable: true, status: "ok" });
         ui.rows.set(2, { id: 2, file: "Vide.torrent", editable: false, status: "invalid" });
@@ -172,6 +175,21 @@ test('la publication demande un titre uniquement si le choix manque ou a changé
         ]).map(row => row.id).join(",");
     `);
     assert.equal(ids, "1,6");
+});
+
+test('le guide indique que le client vérifie les fichiers pendant l’attente', () => {
+    const view = guide(`
+        const footer = {};
+        document.querySelector = () => footer;
+        G.phase = "report";
+        ui.status.tool = "client";
+        guideFoot();
+        footer.innerHTML;
+    `);
+    assert.match(view, /role="status"/);
+    assert.match(view, /vérification dans le client BitTorrent en cours/);
+    assert.match(view, /id="g-journal"/);
+    assert.doesNotMatch(view, /id="g-publish"/);
 });
 
 test('le partage avant publication est accessible à côté de Publier', () => {
@@ -203,4 +221,53 @@ test('le guide propose automatiquement le partage une seule fois après l’anal
         opened;
     `);
     assert.equal(prompts, 1);
+});
+
+test("la place occupée est entourée et exclue du groupe prêt", () => {
+    const view = guide(`
+        const version = {id: 42, title: "Film", status: "pending",
+            attributes: {resolution: ["1080p"], source: ["bluray"]},
+            labels: {"langue-audio": ["VFF"]}, seeders: 3};
+        const row = {id: 1, editable: true, status: "ok", place_taken: version,
+            place: {resolution: ["1080p"], source: ["bluray", "web-dl"]}};
+        guideBucket(row) + existingVersionsHtml([version], row);
+    `);
+    assert.match(view, /^fix/);
+    assert.match(view, /Place prise : Film \(fiche n° 42\)/);
+    assert.match(view, /place-grid__selected place-grid__taken/);
+    assert.match(view, /VFF.*[\s\S]*3 seeder/);
+    assert.match(view, /Libre/);
+});
+
+test("une analyse entièrement filtrée explique pourquoi l’aperçu est vide", () => {
+    const title = guide(`
+        renderGuide = () => {};
+        guideEvent({type: "scan_done", total: 2, filtered: 2});
+        G.error.title;
+    `);
+    assert.equal(title, "Aucun torrent retenu");
+});
+
+test("la reprise après création analyse le torrent créé même avec un filtre de visibilité", () => {
+    const visibility = guide(`
+        renderGuide = () => {};
+        document.querySelectorAll = () => [];
+        let visibility;
+        startScan = (_, options) => { visibility = options.visibility; return true; };
+        guideEvent({type: "create_done", made: 1, files: ["Episode.torrent"], output: "S01"});
+        visibility;
+    `);
+    assert.equal(visibility, "all");
+});
+
+test("le bilan indique la fiche du doublon de ce compte sans compter un envoi", () => {
+    const view = guide(`
+        ui.rows.set(1, {id: 1, title: "Film", editable: true, status: "own_duplicate"});
+        ui.order = [1];
+        G.summary = {summary: "doublons de ce compte : 1", submitted_ids: [],
+            own_duplicates: ["Doublon de ce compte : fiche n° 74 · Mon film"]};
+        guideDoneHtml();
+    `);
+    assert.match(view, /fiche n° 74 · Mon film/);
+    assert.match(view, /<b>0<\/b><span>envoyées/);
 });

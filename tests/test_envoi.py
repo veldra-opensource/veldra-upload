@@ -237,6 +237,42 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertIn("probablement publiés      : 1", output)
         self.assertEqual(self.report()[0]["status"], "probable")
 
+    def test_version_conflict_is_refused_once_and_batch_continues(self):
+        self.write_torrent("a.torrent", self.valid_info(name=b"Film.A"))
+        self.write_torrent("b.torrent", self.valid_info(name=b"Film.B"))
+        conflict = {"error": "version_existante", "message": "Cette place est prise.",
+                    "existing": {"id": 5, "title": "Film A", "status": "pending"}}
+        server = FakeServer([(409, conflict), (201, {"id": 7, "status": "pending"})])
+        self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(server.post_calls, 2)
+        self.assertEqual([row["status"] for row in self.report()], ["version_existante", "pending"])
+        self.assertIn("fiche n° 5 · Film A", self.report()[0]["message"])
+        self.assertEqual(self.report()[0]["id"], "5")
+        self.assertIn("version_existante", [row["status"] for row in self.state()["uploads"].values()])
+        again = FakeServer([])
+        self.run_cli(again, *self.args("--envoyer", "--oui"))
+        self.assertEqual(again.post_calls, 0)
+
+    def test_force_resends_version_previously_refused(self):
+        self.write_torrent("a.torrent", self.valid_info())
+        conflict = FakeServer([(409, {"error": "version_existante", "message": "Place prise"})])
+        self.run_cli(conflict, *self.args("--envoyer", "--oui"))
+        self.assertEqual(self.report()[0]["message"], "Place prise")
+        self.assertEqual(self.report()[0]["id"], "")
+        forced = FakeServer([(201, {"id": 8, "status": "active"})])
+        self.run_cli(forced, *self.args("--envoyer", "--oui", "--force"))
+        self.assertEqual(forced.post_calls, 1)
+        self.assertEqual(self.report()[0]["id"], "8")
+
+    def test_conflict_details_already_in_message_are_not_repeated(self):
+        self.write_torrent("a.torrent", self.valid_info())
+        message = "Place prise : Film A (fiche n° 5)"
+        server = FakeServer([(409, {"error": "version_existante", "message": message,
+                                    "existing": {"id": 5, "title": "Film A"}})])
+        self.run_cli(server, *self.args("--envoyer", "--oui"))
+        self.assertEqual(self.report()[0]["message"], message)
+        self.assertEqual(self.report()[0]["id"], "5")
+
     def test_plain_duplicate_is_a_duplicate(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())
         server = FakeServer([(409, {"error": "torrent_en_double"})])
@@ -245,23 +281,29 @@ class CliEnvoiTests(TorrentFixtureMixin, unittest.TestCase):
         self.assertIn("doublons                  : 1", output)
         self.assertEqual(self.report()[0]["status"], "duplicate")
 
-    def test_own_duplicate_counts_as_success(self) -> None:
+    def test_own_duplicate_is_not_counted_as_a_new_upload(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())
         server = FakeServer([(409, {"error": "torrent_en_double", "info_hash": "x",
                                     "existing": {"id": 5, "title": "t", "status": "active", "is_own": True}})])
         code, output, _ = self.run_cli(server, *self.args("--envoyer", "--oui"))
         self.assertEqual(code, 0)
-        self.assertIn("mises en ligne immédiates : 1", output)
-        self.assertIn("doublons                  : 0", output)
-        self.assertEqual(self.report()[0]["status"], "active")
+        self.assertIn("mises en ligne immédiates : 0", output)
+        self.assertIn("doublons de ce compte     : 1", output)
+        self.assertIn("Doublon de ce compte : fiche n° 5 · t", output)
+        self.assertEqual(self.report()[0]["status"], "own_duplicate")
         self.assertEqual(list(self.state()["uploads"].values())[0]["id"], 5)
 
     def test_other_account_duplicate_is_a_duplicate(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())
-        server = FakeServer([(409, {"error": "torrent_en_double",
-                                    "existing": {"id": 5, "status": "active", "is_own": False}})])
+        server = FakeServer([(502, {}), (409, {"error": "torrent_en_double",
+                                    "existing": {"id": 5, "title": "Film A", "status": "active", "is_own": False}})])
         code, output, _ = self.run_cli(server, *self.args("--envoyer", "--oui"))
         self.assertIn("doublons                  : 1", output)
+        self.assertIn("= doublon : fiche n° 5 · Film A", output)
+        self.assertNotIn("probablement publié :", output)
+        self.assertNotIn("ce torrent existe déjà", output)
+        self.assertIn("fiche n° 5 · Film A", self.report()[0]["message"])
+        self.assertEqual(self.report()[0]["id"], "5")
 
     def test_publication_rate_limit_waits_retry_after(self) -> None:
         self.write_torrent("a.torrent", self.valid_info())

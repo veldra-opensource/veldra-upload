@@ -2397,7 +2397,7 @@ class UploadPreviewApp:
                 elif kind == "publish_done":
                     counters, report_path, stopped = payload
                     labels = {"sent": "en ligne", "pending": "en attente de validation",
-                              "probable": "probablement publiés", "duplicate": "doublons", "failed": "échecs"}
+                              "probable": "probablement publiés", "duplicate": "doublons", "own_duplicate": "doublons de ce compte", "refused": "refusés (place prise)", "failed": "échecs"}
                     summary = ", ".join(
                         f"{labels.get(key, key)} : {value}" for key, value in sorted(counters.items())
                     ) or "aucun envoi"
@@ -2671,7 +2671,7 @@ class UploadPreviewApp:
             messagebox.showerror("Fiche Veldra", str(exc))
             return
         entry = state["uploads"].get(item.meta.info_hash, {})
-        torrent_id = core._int_or_none(entry.get("id")) if isinstance(entry, dict) else None
+        torrent_id = core._int_or_none(entry.get("id")) if isinstance(entry, dict) and entry.get("status") in {"active", "pending"} else None
         if not torrent_id or torrent_id < 1:
             messagebox.showinfo("Fiche Veldra", "Aucun numéro de fiche dans l’historique local.")
             return

@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { fileUnder } from './torrent.mjs';
-import { detectMediaAttributes } from './media-attributes.mjs';
+import { detectMediaAttributes, hasDolbyVision } from './media-attributes.mjs';
 
 export const videoFile = /\.(mkv|mp4|m4v|mov|avi|m2ts|mts|ts|webm|mpg|mpeg|wmv|vob)$/i;
 const runLocal = promisify(execFile);
@@ -17,7 +17,7 @@ const formats = 'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf';
 const entries = [
   'format=format_name,duration,bit_rate', 'format_tags=source,source_type',
   'stream=index,codec_type,codec_name,profile,width,height,field_order,avg_frame_rate,bit_rate,pix_fmt,color_transfer,channels,channel_layout',
-  'stream_tags',
+  'stream_tags', 'stream_side_data=side_data_type',
   'stream_disposition=attached_pic,forced'
 ].join(':');
 
@@ -121,7 +121,7 @@ export function technicalDescription(info, filename, releaseName) {
       lines.push('Vidéo : ' + details([codec(stream.codec_name), stream.profile,
         stream.width && stream.height ? stream.width + ' × ' + stream.height : '',
         frameRate(stream.avg_frame_rate), bitrate || 'débit vidéo non renseigné', stream.pix_fmt,
-        { smpte2084: 'PQ', 'arib-std-b67': 'HLG' }[stream.color_transfer],
+        hasDolbyVision(stream) ? 'Dolby Vision' : { smpte2084: 'PQ', 'arib-std-b67': 'HLG' }[stream.color_transfer],
         tags.encoder ? 'encodeur déclaré : ' + tags.encoder : '']));
     } else if (stream.codec_type === 'audio') {
       lines.push('Audio ' + (++audio) + ' : ' + details([language, codec(stream.codec_name), stream.profile,

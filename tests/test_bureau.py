@@ -374,6 +374,70 @@ class BackendTests(unittest.TestCase):
         self.assertIn("Le film", Path(done["report"]).read_text(encoding="utf-8-sig"))
         self.assertEqual(backend.items[2].title, "Film original")
 
+    def test_legacy_open_published_ignores_refused_existing_id(self):
+        import veldra_upload_gui as legacy
+
+        item = SimpleNamespace(meta=SimpleNamespace(info_hash="fixture"))
+        window = SimpleNamespace(connected=True, state_path=Path("state.json"),
+                                 tree=SimpleNamespace(selection=lambda: ["row"]),
+                                 item_by_iid={"row": item})
+        for status in ("version_existante", "duplicate"):
+            with self.subTest(status=status), patch.object(core, "load_state", return_value={
+                "uploads": {"fixture": {"id": 71, "status": status}},
+            }), patch.object(legacy.messagebox, "showinfo"), patch.object(legacy.webbrowser, "open") as open_page:
+                legacy.UploadPreviewApp.open_published_torrent(window)
+                open_page.assert_not_called()
+
+    def test_refused_existing_ids_never_count_as_published(self):
+        import csv
+        from dataclasses import replace
+
+        backend, events = self.make_backend()
+        folder = Path(self.tmp.name) / "refused-existing"
+        folder.mkdir(exist_ok=True)
+        backend.state_path = folder / "state.json"
+        backend.scan_options["guided"] = True
+        backend.connected = True
+        backend.config.require_seed_verification = False
+        backend.config.seeders_check_after_upload = True
+        backend.config.delay_seconds = 0
+
+        path = next(p for p in self.torrents.glob("*.torrent") if p.name != "casse.torrent")
+        meta = core.read_torrent(path)
+        for i in (1, 2, 3, 4):
+            backend.items[i] = core.PreviewItem(
+                path, meta=replace(meta, info_hash=f"{i:040x}"),
+                category_id=1, category_slug="films", title="Film",
+            )
+        backend.order = [1, 2, 3, 4]
+        responses = [
+            (409, {"error": "version_existante", "existing": {"id": 71, "title": "Version existante"}}),
+            (409, {"error": "torrent_en_double", "existing": {"id": 72, "title": "Autre compte", "is_own": False}}),
+            (201, {"id": 73, "status": "active"}),
+            (409, {"error": "torrent_en_double", "existing": {"id": 74, "title": "Mon film", "is_own": True}}),
+        ]
+        posts = [(status, json.dumps(body).encode()) for status, body in responses]
+        with patch.object(self.desktop, "base_dir", return_value=folder), patch.object(
+            core, "_request", side_effect=posts
+        ), patch.object(core, "check_account_seed_batch", return_value=[]) as check:
+            self.assertEqual(backend.publishGuided('{"1":"Film","2":"Film","3":"Film","4":"Film"}'), "")
+            done = self.pump_until(backend, events, "publish_done")
+            check.assert_called_once_with(backend.config, [73])
+        self.assertEqual(done["submitted_ids"], [3])
+        self.assertIn("en ligne : 1", done["summary"])
+        self.assertIn("refusés (place prise) : 1", done["summary"])
+        self.assertIn("doublons : 1", done["summary"])
+        self.assertIn("doublons de ce compte : 1", done["summary"])
+        self.assertEqual(done["own_duplicates"], ["Doublon de ce compte : fiche n° 74 · Mon film"])
+        statuses = {e["row"]["id"]: e["row"]["status"] for e in events if e["type"] == "row_updated"}
+        self.assertEqual(statuses, {1: "refused", 2: "failed", 3: "sent", 4: "own_duplicate"})
+        history = [e for e in events if e["type"] == "status"][-1]
+        self.assertEqual(history["already"], [1, 2, 3, 4])
+        self.assertEqual(history["already_published"], [3, 4])
+        with Path(done["report"]).open(encoding="utf-8-sig", newline="") as handle:
+            report = list(csv.DictReader(handle))
+        self.assertEqual([row["id"] for row in report], ["71", "72", "73", "74"])
+
     def test_guided_tmdb_search_returns_selectable_movie_ids(self) -> None:
         backend, events = self.make_backend()
         backend.items[1] = core.PreviewItem(Path("film.torrent"), category_slug="films")

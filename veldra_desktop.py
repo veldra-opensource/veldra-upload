@@ -1784,7 +1784,13 @@ class Backend(QObject):
                         if item.client_data_dir:
                             guided_media = self.scan_options.get("guided") and item.category_slug in {"films", "series"}
                             missing_technical = self._missing_technical_groups(item) if guided_media and not manual else []
-                            if missing_technical and not item.meta.multi_file:
+                            needs_dolby_probe = (
+                                guided_media and not manual and len(core.pack_videos(item.meta)) == 1
+                                and re.search(r"(?i)\b(?:HEVC|H[._ -]?265|x265|2160p)\b",
+                                              " ".join((item.title, *item.attribute_labels)))
+                                and not re.search(r"(?i)\b(?:DV|Dolby Vision|SDR)\b", item.title)
+                            )
+                            if needs_dolby_probe or (missing_technical and not item.meta.multi_file):
                                 video = next(iter(self._nfo_video_paths(item)), "")
                                 if video:
                                     core.seed.check_cancel(cancel)
@@ -1890,8 +1896,13 @@ class Backend(QObject):
         if result:
             status, warning = result
         category = self.catalog.categories.get(item.category_id)
-        versions = getattr(item, "existing_versions", None) if guided else None
         suggested = core.suggest_veldra_title(item)[:255] if meta and guided else ""
+        versions = self._place_versions(item)
+        conflict = self._place_conflict(item, item.title, versions)
+        if not result and getattr(item, "_checking_place", False):
+            status, warning = "blocked", "Vérification de la place en cours…"
+        elif conflict and not result:
+            status, warning = "blocked", self._place_message(conflict)
         missing_audio = bool(item.category_error and category and any(
             group.required and group.slug == "langue-audio"
             and not any(value in group.values for value in item.attribute_ids)
@@ -1926,7 +1937,8 @@ class Backend(QObject):
             "tmdb_type": item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie"),
             "season": self._guided_season(item) if guided else None,
             "existing_versions": versions,
-            "possible_duplicate": self._possible_duplicate(item, suggested, versions),
+            "place": self._place_attributes(item),
+            "place_taken": conflict,
         }
 
     @Slot(int, result=str)
@@ -2118,7 +2130,8 @@ class Backend(QObject):
         if item.seed_note and not new.error:
             new.seed_note = item.seed_note
         self.items[item_id] = new
-        if not same_identity and tmdb_id and self.connected:
+        if new.existing_versions is None and tmdb_id and self.connected:
+            new._checking_place = True
             config = replace(self.config, timeout_seconds=5)
             kind = new.extra.get("tmdb_type") or ("tv" if new.category_slug == "series" else "movie")
 
@@ -2140,17 +2153,19 @@ class Backend(QObject):
         sendable = sum(1 for i in self.order if self._sendable(self.items[i]))
         errors = sum(1 for i in self.order if not self._sendable(self.items[i]))
         already = []
+        already_published = []
         if self.scan_options.get("guided") and self.order and not self.scanning and not self.publishing:
             try:
                 uploads = core.load_state(self.state_path)["uploads"]
                 already = [i for i in self.order if self.items[i].meta and self.items[i].meta.info_hash in uploads]
+                already_published = [i for i in already if uploads[self.items[i].meta.info_hash].get("status") in {"active", "pending"}]
             except SystemExit:
                 pass  # publishStart displays the state-file error.
         self.emit(
             "status", connected=self.connected, scanning=self.scanning, publishing=self.publishing,
             creating=self.creating, tool=self.tool_busy, sendable=sendable, errors=errors, total=len(self.order),
             can_publish=self.connected and not self.scanning and not self.publishing and not self.upload_blocked and sendable > 0,
-            blocked=self.upload_blocked or "", already=already,
+            blocked=self.upload_blocked or "", already=already, already_published=already_published,
         )
 
     @Slot(result=str)
@@ -2218,24 +2233,48 @@ class Backend(QObject):
 
         threading.Thread(target=search, daemon=True).start()
 
-    def _possible_duplicate(self, item, suggested: str, versions) -> bool:
-        if not versions:
-            return False
-        tmdb_type = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
+    def _place_attributes(self, item):
         prepared = {}
         for token in self._attribute_tokens(item):
             group, separator, value = token.partition(":")
-            if separator:
+            if separator and group in core.VERSION_GROUPS:
                 prepared.setdefault(group, []).append(value)
-        return any(core.matching_version(prepared, version, tmdb_type, suggested or item.title) for version in versions)
+        return prepared
+
+    def _place_versions(self, item, title=None):
+        versions = getattr(item, "existing_versions", None)
+        if versions is None:
+            return None
+        category = self.catalog.categories.get(item.category_id)
+        values = {group.slug: {str(key): value[0] for key, value in group.values.items()}
+                  for group in (category.groups if category else []) if group.slug in core.VERSION_GROUPS}
+        kind = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
+        versions = [version for version in versions if
+                    core.same_place_scope(kind, title or item.title, str(version.get("title") or ""))]
+        return [{**version, "attributes": {
+            group: [values.get(group, {}).get(str(value), str(value)) for value in selected]
+            for group, selected in version["attributes"].items() if isinstance(selected, list)
+        }} if isinstance(version.get("attributes"), dict) else version for version in versions]
+
+    def _place_conflict(self, item, title, versions=None):
+        if not item.extra.get("tmdb_id"):
+            return None
+        kind = item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie")
+        prepared = self._place_attributes(item)
+        return next((version for version in (versions if versions is not None else self._place_versions(item, title)) or []
+                     if core.matching_version(prepared, version, kind, title)), None)
+
+    @staticmethod
+    def _place_message(version):
+        return f"Place prise : {version.get('title', '')} (fiche n° {version.get('id', '?')})"
 
     def _publish_draft(self, item_id: int) -> dict:
         item = self.items[item_id]
-        versions = getattr(item, "existing_versions", None)
         suggested = core.suggest_veldra_title(item)[:255]
         default = item.title
         if item.meta and default in (item.meta.name, item.path.stem):
             default = suggested or default
+        versions = self._place_versions(item, default)
         description = item.description
         report_inserted = False
         report_warning = ""
@@ -2259,7 +2298,8 @@ class Backend(QObject):
             "category": item.category_slug, "tmdb_id": item.extra.get("tmdb_id"),
             "tmdb_type": item.extra.get("tmdb_type") or ("tv" if item.category_slug == "series" else "movie"),
             "existing_versions": versions,
-            "possible_duplicate": self._possible_duplicate(item, suggested, versions),
+            "place": self._place_attributes(item),
+            "place_taken": self._place_conflict(item, default, versions),
             "description": description, "description_note": item.extra.get("_description_note", ""),
             "has_nfo": item.nfo is not None,
             "report_inserted": report_inserted, "report_warning": report_warning,
@@ -2444,6 +2484,8 @@ class Backend(QObject):
                         "description": self.items[i].description, "force_pending": True,
                     } for i in to_send
                 }
+        if not guided and not retry and isinstance(drafts, dict):
+            to_send = [i for i in to_send if str(i) in drafts or not self._publish_draft(i)["place_taken"]]
         if not to_send:
             return "Aucun fichier valide à publier."
         if not isinstance(drafts, dict) or set(drafts) != {str(i) for i in to_send}:
@@ -2461,6 +2503,10 @@ class Backend(QObject):
             item = self.items[i]
             if not isinstance(title, str) or not 1 <= len(title.strip()) <= 255 or any(ord(char) < 32 for char in title):
                 return f"Titre invalide pour {item.path.name}. Saisissez entre 1 et 255 caractères sur une ligne."
+            if getattr(item, "_checking_place", False):
+                return "Vérification de la place en cours. Réessayez après sa fin."
+            if conflict := self._place_conflict(item, title.strip()):
+                return self._place_message(conflict)
             if not isinstance(description, str):
                 return "Description invalide."
             description = description.strip()
@@ -2513,6 +2559,7 @@ class Backend(QObject):
         counters: dict[str, int] = {}
         published: list = []
         submitted_ids: list[int] = []
+        own_duplicates: list[str] = []
         report = core.Report(report_path)
         try:
             for index, item_id in enumerate(ids, start=1):
@@ -2545,6 +2592,8 @@ class Backend(QObject):
                         result.message = " ".join(filter(None, (result.message, note)))
                         result.label += " — " + note
                 counters[result.counter] = counters.get(result.counter, 0) + 1
+                if result.counter == "own_duplicate":
+                    own_duplicates.append(result.label)
                 if result.counter in ("sent", "pending"):
                     submitted_ids.append(item_id)
                 if result.counter in ("sent", "pending") and result.torrent_id not in (None, ""):
@@ -2572,7 +2621,7 @@ class Backend(QObject):
             self.queue.put(("info", f"Erreur pendant la publication : {exc.__class__.__name__} : {exc}"))
         finally:
             report.close()
-            self.queue.put(("publish_done", (counters, report_path, self.stop_requested.is_set(), submitted_ids)))
+            self.queue.put(("publish_done", (counters, report_path, self.stop_requested.is_set(), submitted_ids, own_duplicates)))
 
     # -------------------------------------------------------------- export CSV
 
@@ -2858,6 +2907,7 @@ class Backend(QObject):
             item_id, item, versions = payload
             if self.items.get(item_id) is item:
                 item.existing_versions = versions
+                item._checking_place = False
                 self.emit("row_updated", row=self._row(item_id))
         elif kind == "client_health":
             request, ok = payload
@@ -2969,7 +3019,7 @@ class Backend(QObject):
             item._request_accepted = result.http_status == 201
             item._request_guided = self.guided_publication
             ok = result.counter in ("sent", "pending", "probable")
-            item._desktop_result = ("sent" if ok else "failed", result.label)  # type: ignore[attr-defined]
+            item._desktop_result = ("sent" if ok else result.counter if result.counter in {"refused", "own_duplicate"} else "failed", result.label)  # type: ignore[attr-defined]
             self.log(f"  {item.path.name} : {result.label}", "ok" if ok else "warn")
             self.emit("row_updated", row=self._row(item_id))
         elif kind == "publish_blocked":
@@ -2977,16 +3027,16 @@ class Backend(QObject):
             self.log(f"Lot arrêté : {payload}", "error")
             self.emit("alert", title="Publication refusée par le site", message=str(payload))
         elif kind == "publish_done":
-            counters, report_path, stopped, submitted_ids = payload
+            counters, report_path, stopped, submitted_ids, own_duplicates = payload
             labels = {"sent": "en ligne", "pending": "en attente de validation", "probable": "probablement publiés",
-                      "duplicate": "doublons", "failed": "échecs"}
+                      "duplicate": "doublons", "own_duplicate": "doublons de ce compte", "refused": "refusés (place prise)", "failed": "échecs"}
             summary = ", ".join(f"{labels.get(k, k)} : {v}" for k, v in sorted(counters.items())) or "aucun envoi"
             self.publishing = False
             self.log(("Publication arrêtée" if stopped else "Publication terminée") + f" — {summary}.", "ok")
             self.log(f"Rapport : {report_path}")
             self.guided_publication = False
             self.emit("publish_done", summary=summary, stopped=stopped, report=str(report_path),
-                      submitted_ids=submitted_ids,
+                      submitted_ids=submitted_ids, own_duplicates=own_duplicates,
                       fulfilled_request=any(self.items[i].extra.get("request_id") and
                                            getattr(self.items[i], "_request_accepted", False) for i in submitted_ids),
                       closed_requests=[{"id": i, "file": self.items[i].path.name,
