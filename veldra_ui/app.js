@@ -2736,6 +2736,8 @@ function renderGuide() {
             ? `${ui.username || ""}${S.seedbox?.connected ? " · seedbox connectée" : ""}`
             : "Hors ligne : simulation, rien n'est envoyé";
     }
+    const disconnect = $("#g-seedbox-off");
+    if (disconnect) disconnect.hidden = !S.seedbox?.connected;
     guideSteps();
     const main = $("#g-main");
     if (!main) return;
@@ -3271,6 +3273,9 @@ function guideWire() {
         });
     });
     on("#g-seedbox", () => seedboxModal());
+    on("#g-seedbox-off", () => {
+        if (S.seedbox?.connected) send("seedboxDisconnect");
+    });
     on("#g-client", () => G.phase === "done" ? guideSendToClient() : clientModal(undefined, undefined, undefined, true));
     on("#g-check-seed", () => send("openUrl", new URL("/upload#mes-envois", ui.site).href));
     on("#g-hand", () => createModal({ source: S.folder || "", output: S.folder || "" }));

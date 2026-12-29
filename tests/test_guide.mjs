@@ -68,6 +68,35 @@ function guide(run) {
     return vm.runInContext(run, context);
 }
 
+test("le mode guidé déconnecte la seedbox et propose de la reconnecter", () => {
+    const outcome = guide(`
+        const disconnect = {hidden: true};
+        const main = {dataset: {}};
+        const sent = [];
+        document.querySelector = (selector) => ({
+            "#g-seedbox-off": disconnect,
+            "#g-main": main,
+        })[selector];
+        document.querySelectorAll = () => [];
+        send = (method) => sent.push(method);
+        S.seedbox = {connected: true, label: "Seedbox de test"};
+        renderGuide();
+        const shownWhileConnected = !disconnect.hidden;
+        disconnect.onclick();
+        S.seedbox.connected = false;
+        renderGuide();
+        disconnect.onclick();
+        JSON.stringify({shownWhileConnected, hiddenAfterDisconnect: disconnect.hidden,
+            reconnect: main.innerHTML.includes('id="g-seedbox"'), sent});
+    `);
+    assert.deepEqual(JSON.parse(outcome), {
+        shownWhileConnected: true,
+        hiddenAfterDisconnect: true,
+        reconnect: true,
+        sent: ["seedboxDisconnect"],
+    });
+});
+
 test('l’accès NAS lance la préparation depuis un dossier réseau ou après connexion SFTP', async () => {
     const scanned = await guide(`
         const button = {};
