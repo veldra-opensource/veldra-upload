@@ -31,9 +31,6 @@ export async function connectClient({ type, address, username, password }) {
     const html = await page.text();
     const namedPage = /<title[^>]*>[^<]*\brutorrent\b/i.test(html);
     const legacyPage = /\bjs\/rtorrent\.js\b/i.test(html) && /\bjs\/webui\.js\b/i.test(html);
-    if (!namedPage && !legacyPage) {
-      throw Error('Le serveur répond, mais la page reçue ne correspond pas à l’interface ruTorrent.');
-    }
     async function rpc(mode, hash) {
       const body = 'mode=' + mode + (hash ? '&hash=' + hash : '');
       const response = await send(base + '/plugins/httprpc/action.php',
@@ -41,6 +38,14 @@ export async function connectClient({ type, address, username, password }) {
       const result = response.ok ? await response.json().catch(() => null) : null;
       if (!result || result.error) throw Error('Commande ruTorrent non confirmée.');
       return result;
+    }
+
+    if (!namedPage && !legacyPage) {
+      const bundledPage = /\bjs\/main\.js\b/i.test(html) && /\bjs\/jquery\.flot\.js\b/i.test(html);
+      const result = bundledPage ? await rpc('list').catch(() => null) : null;
+      if (!result?.t || typeof result.t !== 'object') {
+        throw Error('Le serveur répond, mais la page reçue ne correspond pas à l’interface ruTorrent.');
+      }
     }
 
     async function torrentState(hash) {

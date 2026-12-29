@@ -11,11 +11,14 @@ let transmissionStarted = false;
 let ruAdded = false;
 let ruStarted = false;
 let ruRechecked = false;
+let ruModern = false;
+let ruBrokenRpc = false;
 const ruHash = 'a'.repeat(40);
 globalThis.fetch = async (url, request) => {
   assert.equal(request.redirect, 'manual');
   if (url.endsWith('/rutorrent/')) {
     assert.equal(request.method, 'GET');
+    if (ruModern) return new Response('<script src="./js/jquery.flot.js?v=4210"></script><script src="./js/main.js?v=4210"></script>');
     return new Response('<title></title><script src="./js/webui.js"></script><script src="./js/rtorrent.js"></script>');
   }
   if (url.endsWith('/rutorrent/php/addtorrent.php')) {
@@ -31,6 +34,7 @@ globalThis.fetch = async (url, request) => {
   if (url.endsWith('/rutorrent/plugins/httprpc/action.php')) {
     const body = new URLSearchParams(request.body);
     if (body.get('mode') === 'list') {
+      if (ruBrokenRpc) return Response.json({ cid: 1 });
       return Response.json({ t: ruAdded ? { [ruHash.toUpperCase()]: [0, 0, 1, Number(ruStarted), 0, 0, 27, 27] } : {} });
     }
     assert.equal(body.get('hash'), ruHash.toUpperCase());
@@ -117,5 +121,9 @@ assert.equal(typeof await connectClient({ ...credentials, type: 'qbittorrent', a
 duplicate = true;
 assert.deepEqual(await qbittorrent(bytes, folder, 'fixture'), { duplicate: true });
 assert.deepEqual(await rutorrent(bytes, folder), { duplicate: true });
+ruModern = true;
+assert.equal(typeof await connectClient({ ...credentials, type: 'rutorrent', address: 'https://test.invalid/rutorrent/' }), 'function');
+ruBrokenRpc = true;
+await assert.rejects(connectClient({ ...credentials, type: 'rutorrent', address: 'https://test.invalid/rutorrent/' }), /ne correspond pas/);
 await assert.rejects(connectClient({ ...credentials, type: 'qbittorrent', address: 'http://test.invalid' }), /HTTPS/);
 console.log('OK · Transmission, qBittorrent et ruTorrent simulés');
