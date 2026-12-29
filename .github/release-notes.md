@@ -1,3 +1,7 @@
+## Veldra Upload 2.5.9
+
+- Corrige la connexion aux versions récentes de ruTorrent. Veldra Upload confirme l’identité du client en lisant sa liste de torrents avant l’envoi.
+
 ## Veldra Upload 2.5.8
 
 - Le mode simplifié affiche **Déconnecter la seedbox** quand une connexion est active. Vous pouvez ensuite vous reconnecter depuis le même écran.
