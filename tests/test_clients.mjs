@@ -72,6 +72,9 @@ globalThis.fetch = async (url, request) => {
   }
   if (url.endsWith('/auth/login')) {
     assert.equal(request.body.get('username'), 'demo');
+    if (url.includes('/qbit52/')) {
+      return new Response(null, { status: 204, headers: { 'Set-Cookie': 'SID=fake; HttpOnly' } });
+    }
     const cookie = url.includes('/qbit/') ? 'QBT_SID_9091=fake' : 'SID=fake';
     return new Response('Ok.', { headers: { 'Set-Cookie': cookie + '; HttpOnly' } });
   }
@@ -94,6 +97,7 @@ globalThis.fetch = async (url, request) => {
   if (!duplicate && request.body.get('torrents')) {
     checkState = { hash: 'fixture', state: 'stoppedDL', progress: 0, amount_left: 27 };
   }
+  if (url.includes('/qbit52/')) return Response.json({ success_count: 1, failure_count: 0, pending_count: 0 });
   return new Response('Ok.');
 };
 
@@ -109,6 +113,9 @@ checkState = undefined;
 qbitComplete = true;
 assert.deepEqual(await qbittorrent(bytes, folder, 'fixture', true), { verification: 'started' });
 assert.equal(qbitStarted, true);
+checkState = undefined;
+const qbittorrent52 = await connectClient({ ...credentials, type: 'qbittorrent', address: 'https://test.invalid/qbit52/' });
+assert.deepEqual(await qbittorrent52(bytes, folder, 'fixture'), { duplicate: false });
 checkState = undefined;
 assert.deepEqual(await transmission(bytes, folder, 'fixture', true), { verification: 'started' });
 assert.equal(transmissionStarted, true);

@@ -177,7 +177,9 @@ export async function connectClient({ type, address, username, password }) {
   const headers = { Origin: url.origin, Referer: base + '/' };
   const login = await send(base + '/api/v2/auth/login', headers, new URLSearchParams({ username, password }));
   const cookies = login.headers.getSetCookie().map(value => value.split(';', 1)[0].trim()).filter(Boolean);
-  if (!login.ok || !cookies.length || (await login.text()).trim() !== 'Ok.') throw Error('Connexion qBittorrent refusée.');
+  if (!login.ok || !cookies.length || (login.status !== 204 && (await login.text()).trim() !== 'Ok.')) {
+    throw Error('Connexion qBittorrent refusée.');
+  }
   headers.Cookie = cookies.join('; ');
   async function torrents(hash) {
     const info = await send(base + '/api/v2/torrents/info', headers, new URLSearchParams({ hashes: hash }));
@@ -196,7 +198,13 @@ export async function connectClient({ type, address, username, password }) {
     form.set('stopped', 'true');
     form.set('paused', 'true');
     const reply = await send(base + '/api/v2/torrents/add', headers, form);
-    if (!reply.ok || (await reply.text()).trim() !== 'Ok.') throw Error('qBittorrent a refusé le torrent.');
+    const body = await reply.text();
+    let accepted = body.trim() === 'Ok.';
+    if (reply.ok && !accepted) {
+      const result = await new Response(body).json().catch(() => null);
+      accepted = result?.success_count === 1 && result.failure_count === 0;
+    }
+    if (!reply.ok || !accepted) throw Error('qBittorrent a refusé le torrent.');
     if (start) {
       try {
         const command = (name) => send(base + '/api/v2/torrents/' + name, headers, new URLSearchParams({ hashes: hash }));

@@ -24,7 +24,7 @@ try {
   const result = await add(bytes, data.folder, data.hash, data.start === true);
   process.stdout.write(JSON.stringify(result));
 } catch (error) {
-  const known = /^(?:Dossier ou torrent invalide\.|Saisissez l’adresse complète du client\.|Utilisez HTTPS, ou HTTP pour un client sur ce PC, sans identifiants dans l’adresse\.|Client inaccessible\. Vérifiez son adresse et sa connexion\.|Le client a refusé la connexion\.|Nom d’utilisateur ruTorrent invalide\.|L’adresse ruTorrent ne renvoie pas son interface \(HTTP [1-5]\d\d\)\.|Le serveur répond, mais la page reçue ne correspond pas à l’interface ruTorrent\.|ruTorrent ne peut pas utiliser ce dossier\.)$/;
+  const known = /^(?:Dossier ou torrent invalide\.|Saisissez l’adresse complète du client\.|Utilisez HTTPS, ou HTTP pour un client sur ce PC, sans identifiants dans l’adresse\.|Client inaccessible\. Vérifiez son adresse et sa connexion\.|Le client a refusé la connexion\.|Nom d’utilisateur ruTorrent invalide\.|L’adresse ruTorrent ne renvoie pas son interface \(HTTP [1-5]\d\d\)\.|Le serveur répond, mais la page reçue ne correspond pas à l’interface ruTorrent\.|ruTorrent ne peut pas utiliser ce dossier\.|Connexion qBittorrent refusée\.|Impossible de vérifier les doublons dans qBittorrent\.|qBittorrent a refusé le torrent\.)$/;
   const message = error instanceof Error && known.test(error.message) ? error.message
     : 'Ajout non confirmé. Vérifiez la liste du client avant de réessayer.';
   process.stdout.write(JSON.stringify({error: message}));
