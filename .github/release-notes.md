@@ -1,3 +1,8 @@
+## Veldra Upload 2.5.10
+
+- Corrige l’envoi vers qBittorrent 5.2 et 5.3. Veldra Upload accepte les nouvelles réponses de l’API Web, tout en restant compatible avec les versions précédentes.
+- Quand qBittorrent refuse la connexion ou le torrent, le message précis s’affiche à la place d’« Ajout non confirmé ».
+
 ## Veldra Upload 2.5.9
 
 - Corrige la connexion aux versions récentes de ruTorrent. Veldra Upload confirme l’identité du client en lisant sa liste de torrents avant l’envoi.
